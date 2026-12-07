@@ -1,6 +1,13 @@
-const { Pool } = require("pg");
+const { Pool, types } = require("pg");
 require("dotenv").config();
 const logger = require("../utils/logger");
+
+// Parse TIMESTAMP WITHOUT TIME ZONE (OID 1114) as UTC since pool enforces timezone=UTC
+types.setTypeParser(1114, (val) => {
+  if (!val) return null;
+  const iso = val.includes("T") ? val : val.replace(" ", "T");
+  return new Date(iso.endsWith("Z") ? iso : `${iso}Z`);
+});
 
 const connectionString = process.env.DATABASE_URL || process.env.NEXT_PUBLIC_DATABASE || "";
 

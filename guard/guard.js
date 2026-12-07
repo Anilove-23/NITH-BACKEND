@@ -164,6 +164,12 @@ router.post(
                     [outpass.id]
                 );
 
+                await client.query(
+                    `INSERT INTO guard_action_log (id, outpass_id, action, gate, remark, guard_id, actioned_at)
+                     VALUES ($1, $2, 'exit', $3, $4, $5, CURRENT_TIMESTAMP);`,
+                    [crypto.randomUUID(), outpass.id, gate || req.guardDevice?.gate || "Main Gate", "Gate exit recorded", guardId]
+                );
+
                 await client.query("COMMIT");
 
                 return res.status(200).json(
@@ -192,7 +198,7 @@ router.post(
                      WHERE id = (
                          SELECT id
                          FROM visit_log
-                         WHERE outpass_id = $2
+                         WHERE outpass_id = $2 AND actual_arrival IS NULL
                          ORDER BY created_at DESC
                          LIMIT 1
                      );`,
@@ -204,6 +210,12 @@ router.post(
                      SET std_status = 'In', is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END, updated_at = CURRENT_TIMESTAMP
                      WHERE id = $1;`,
                     [outpass.id]
+                );
+
+                await client.query(
+                    `INSERT INTO guard_action_log (id, outpass_id, action, gate, remark, guard_id, actioned_at)
+                     VALUES ($1, $2, 'enter', $3, $4, $5, CURRENT_TIMESTAMP);`,
+                    [crypto.randomUUID(), outpass.id, gate || req.guardDevice?.gate || "Main Gate", "Gate entry recorded", guardId]
                 );
 
                 await client.query("COMMIT");
@@ -353,7 +365,7 @@ router.post(
                      WHERE id = (
                          SELECT id
                          FROM visit_log
-                         WHERE outpass_id = $2
+                         WHERE outpass_id = $2 AND actual_arrival IS NULL
                          ORDER BY created_at DESC
                          LIMIT 1
                      );`,

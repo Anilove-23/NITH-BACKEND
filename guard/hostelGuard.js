@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const router = express.Router();
 const pool = require("../db/db");
 const asyncHandler = require("../utils/asyncHandler");
@@ -217,6 +218,13 @@ router.post(
                     [outpass.id]
                 );
 
+                await client.query(
+                    `INSERT INTO hostel_guard_action_log
+                        (id, outpass_id, action, gate, remark, guard_id, actioned_at)
+                     VALUES ($1, $2, 'hostel_exit', $3, $4, $5, CURRENT_TIMESTAMP);`,
+                    [crypto.randomUUID(), outpass.id, device.gate || "Hostel Gate", remark || "", guardId]
+                );
+
                 await client.query("COMMIT");
 
                 return res.status(200).json(
@@ -272,6 +280,13 @@ router.post(
                         [outpass.id]
                     );
                 }
+
+                await client.query(
+                    `INSERT INTO hostel_guard_action_log
+                        (id, outpass_id, action, gate, remark, guard_id, actioned_at)
+                     VALUES ($1, $2, 'hostel_enter', $3, $4, $5, CURRENT_TIMESTAMP);`,
+                    [crypto.randomUUID(), outpass.id, device.gate || "Hostel Gate", remark || "", guardId]
+                );
 
                 await client.query("COMMIT");
 
