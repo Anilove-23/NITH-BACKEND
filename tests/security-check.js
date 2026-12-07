@@ -148,17 +148,17 @@ describe('3. Role-Based Access Control Boundaries', () => {
 });
 
 describe('4. Input Validation & Error Handling', () => {
-    it('requires the one-time grant when submitting signup details', async () => {
+    it('rejects non-@nith.ac.in email when submitting signup details without OTP', async () => {
         const res = await makeRequest('/api/auth/signup', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                name: 'Test Student', email: 'test@nith.ac.in', password: 'longpassword',
+                name: 'Test Student', email: 'test@gmail.com', password: 'longpassword',
                 phone: '1234567890', hostel: 'A', room: '101', department: 'CSE',
                 rollno: '123', degree_type: 'BTech', academic_year: '1'
             })
         });
-        assert.equal(res.status, 403);
+        assert.equal(res.status, 400);
     });
     it('handles empty login bodies gracefully with 400 Bad Request', async () => {
         const res = await makeRequest('/api/auth/login', {

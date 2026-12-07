@@ -3,9 +3,11 @@ const router = express.Router();
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const pool = require("../db/db");
-const { generateOtp } = require("./otp");
-const { queueOtp, dispatchOne } = require('../queues/durableOtp');
-const { otpLimiter, otpVerifyLimiter, authLimiter } = require("../middleware/rateLimiter");
+// [OTP DISABLED]
+// const { generateOtp } = require("./otp");
+// const { queueOtp, dispatchOne } = require('../queues/durableOtp');
+// const { otpLimiter, otpVerifyLimiter, authLimiter } = require("../middleware/rateLimiter");
+const { authLimiter } = require("../middleware/rateLimiter");
 const {
     getClientIp,
     getRefreshTokenExpiry,
@@ -18,6 +20,7 @@ const { createSession, checkSessionConflict, deactivateUserSessions } = require(
 
 const COLLEGE_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@nith\.ac\.in$/;
 
+/* [OTP DISABLED]
 function hashOtp(otp) {
     return crypto.createHash("sha256").update(String(otp).trim()).digest("hex");
 }
@@ -91,8 +94,6 @@ router.post("/verify-signup-otp", otpVerifyLimiter, async (req, res) => {
         const { email, otp } = req.body;
         const normalizedEmail = String(email || "").trim().toLowerCase();
 
-        // ===================== TESTING MODE =====================
-        // In production, bypass is strictly disabled.
         const isBypassOtp = process.env.NODE_ENV !== "production" &&
                             process.env.TESTING_MODE === "true" &&
                             String(otp).trim() === "123456";
@@ -100,7 +101,6 @@ router.post("/verify-signup-otp", otpVerifyLimiter, async (req, res) => {
         const registrationGrant = crypto.randomBytes(32).toString('hex');
         const grantHash = hashOtp(registrationGrant);
         if (!isBypassOtp) {
-            // -- REAL OTP VERIFICATION --
             const hashedOtp = hashOtp(otp);
 
             const otpCheck = await pool.query(
@@ -125,7 +125,6 @@ router.post("/verify-signup-otp", otpVerifyLimiter, async (req, res) => {
         } else {
             await pool.query("INSERT INTO otp_verification (id, person_id, otp, expires_at, is_verified) VALUES ($1, $2, $3, NOW() + INTERVAL '15 minutes', true)", [crypto.randomUUID(), normalizedEmail, grantHash]);
         }
-        // =========================================================
 
         return res.status(200).json({ success: true, message: "OTP verified", registrationGrant });
     } catch (err) {
@@ -133,11 +132,12 @@ router.post("/verify-signup-otp", otpVerifyLimiter, async (req, res) => {
         return res.status(500).json({ success: false, message: "Internal Server Error during OTP verification" });
     }
 });
+*/
 
-// 3. /signup
+// 3. /signup (works directly without OTP while OTP logic is disabled)
 router.post("/signup", authLimiter, async (req, res) => {
     try {
-        const { name, email, password, phone, hostel, room, department, rollno, degree_type, academic_year, forceLogout, registrationGrant } = req.body;
+        const { name, email, password, phone, hostel, room, department, rollno, degree_type, academic_year, forceLogout } = req.body;
         const normalizedEmail = String(email || "").trim().toLowerCase();
 
         if (!normalizedEmail || !COLLEGE_EMAIL_REGEX.test(normalizedEmail)) {
@@ -187,8 +187,16 @@ router.post("/signup", authLimiter, async (req, res) => {
             });
         }
 
+        /* [OTP DISABLED] Skip email OTP registration grant check
+        const { registrationGrant } = req.body;
         if (!registrationGrant || !/^[a-f0-9]{64}$/i.test(registrationGrant)) {
             return res.status(403).json({ success: false, message: "Email verification grant required" });
+        }
+        */
+
+        const existingUser = await pool.query("SELECT id FROM students WHERE email = $1 OR roll_no = $2 LIMIT 1", [normalizedEmail, rollno.trim()]);
+        if (existingUser.rows.length > 0) {
+            return res.status(409).json({ success: false, message: "Account with this email or roll number already exists. Please login." });
         }
 
         // Hash password
@@ -199,6 +207,7 @@ router.post("/signup", authLimiter, async (req, res) => {
         try {
             await client.query("BEGIN");
 
+            /* [OTP DISABLED]
             const consumed = await client.query(
                 "DELETE FROM otp_verification WHERE person_id = $1 AND otp = $2 AND is_verified = true AND expires_at > NOW() RETURNING id",
                 [normalizedEmail, hashOtp(registrationGrant)]
@@ -207,6 +216,7 @@ router.post("/signup", authLimiter, async (req, res) => {
                 await client.query('ROLLBACK');
                 return res.status(403).json({ success: false, message: "Email verification grant expired or used" });
             }
+            */
 
             const hostelResult = await client.query('SELECT id, name FROM hostel WHERE name = $1', [hostel.trim()]);
             const hostelRecord = hostelResult.rows[0];
@@ -232,7 +242,7 @@ router.post("/signup", authLimiter, async (req, res) => {
                 `INSERT INTO students
                 (id, name, email, password, phone, hostel, hostel_id, physical_room_id, department, roll_no, degree_type, academic_year, current_year)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-                [studentId, name, normalizedEmail, hashedPassword, phone, hostelRecord.name, hostelRecord.id, roomRecord.id, department, rollno, degree_type, academic_year, currentYear]
+                [studentId, name.trim(), normalizedEmail, hashedPassword, phone.trim(), hostelRecord.name, hostelRecord.id, roomRecord.id, department.trim(), rollno.trim(), degree_type, academic_year, currentYear]
             );
 
             await client.query("COMMIT");
@@ -309,9 +319,8 @@ router.post("/signup", authLimiter, async (req, res) => {
         }
     } catch (err) {
         console.error("Signup error:", err);
-        // Handle unique constraint errors (e.g. roll_no already exists)
         if (err.code === '23505') {
-             return res.status(400).json({ success: false, message: "Roll number or email already in use." });
+             return res.status(409).json({ success: false, message: "Roll number or email already in use." });
         }
         return res.status(500).json({ success: false, message: "Internal Server Error during signup" });
     }

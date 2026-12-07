@@ -22,7 +22,7 @@ const auth = require("./middleware/middleware");
 const authorizeRoles = require("./middleware/authorizeRoles");
 const { authIpLimiter } = require('./middleware/rateLimiter');
 const { startCleanupScheduler } = require('./utils/cleanupScheduler');
-const { startOtpDispatcher } = require('./queues/durableOtp');
+// [OTP DISABLED] const { startOtpDispatcher } = require('./queues/durableOtp');
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -208,7 +208,7 @@ app.use((err, req, res, next) => {
 startCleanupScheduler();
 
 if (require.main === module) {
-    startOtpDispatcher();
+    // [OTP DISABLED] startOtpDispatcher();
     app.listen(PORT, () => {
         logger.info(`Hostel Backend server listening successfully on port ${PORT}`);
     });

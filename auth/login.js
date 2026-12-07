@@ -3,9 +3,11 @@ const router = express.Router();
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const pool = require("../db/db");
-const { generateOtp } = require("./otp");
-const { queueOtp, dispatchOne } = require('../queues/durableOtp');
-const { authLimiter, otpVerifyLimiter } = require("../middleware/rateLimiter");
+// [OTP DISABLED]
+// const { generateOtp } = require("./otp");
+// const { queueOtp, dispatchOne } = require('../queues/durableOtp');
+// const { authLimiter, otpVerifyLimiter } = require("../middleware/rateLimiter");
+const { authLimiter } = require("../middleware/rateLimiter");
 const {
     getClientIp,
     getRefreshTokenExpiry,
@@ -18,7 +20,7 @@ const { createSession, checkSessionConflict, getActiveSessionFromRequest, deacti
 
 router.post("/login", authLimiter, async (req, res) => {
     try {
-        const { email, password, role, forceLogout } = req.body;
+        const { email, password, forceLogout } = req.body;
         if (!email || !password) {
             return res.status(400).json({ success: false, message: "Email and password are required" });
         }
@@ -35,7 +37,6 @@ router.post("/login", authLimiter, async (req, res) => {
             });
         }
 
-        // Note: Currently only supporting "student" role logic.
         const userCheck = await pool.query(
             `SELECT s.*, r.room_number AS room_number
              FROM students s
@@ -55,6 +56,7 @@ router.post("/login", authLimiter, async (req, res) => {
             return res.status(401).json({ success: false, message: "Invalid email or password" });
         }
 
+        /* [OTP DISABLED] Direct login without OTP
         // Persist the OTP and delivery job together before attempting delivery.
         const otp = generateOtp();
 
@@ -87,20 +89,72 @@ router.post("/login", authLimiter, async (req, res) => {
         }
 
         return res.status(200).json({ success: true, message: "OTP generated" });
+        */
+
+        // Deactivate older active sessions for this student on fresh login
+        await deactivateUserSessions(user.id, "STUDENT");
+
+        // Prepare session details
+        const refreshTtl = getRefreshTokenExpiry("student");
+        const refreshToken = generateRefreshToken();
+        const refreshTokenHash = await hashRefreshToken(refreshToken);
+        const refreshExpiresAt = new Date(Date.now() + refreshTtl);
+        const ipAddress = getClientIp(req);
+        const userAgent = req.headers["user-agent"] || null;
+
+        // Create user_session in DB
+        const session = await createSession({
+            actorId: user.id,
+            actorType: "STUDENT",
+            ipAddress,
+            userAgent,
+            role: "student",
+            refreshTokenHash,
+            refreshExpiresAt,
+            machineId: req.body.machineId || null
+        });
+
+        // Generate short-lived Access Token containing sessionId
+        const accessToken = generateAccessToken({
+            id: user.id,
+            email: user.email,
+            role: "student",
+            hostel: user.hostel,
+            sessionId: session.id
+        });
+
+        // Remove sensitive fields
+        delete user.password;
+        user.physical_room_id = user.room_number || user.physical_room_id;
+        delete user.room_number;
+        user.role = "student";
+
+        // Set persistent HttpOnly cookies
+        const cookieOpts = getCookieOptions(req, refreshTtl);
+        res.cookie("token", accessToken, cookieOpts);
+        res.cookie("accessToken", accessToken, cookieOpts);
+        res.cookie("refreshToken", refreshToken, cookieOpts);
+
+        return res.status(200).json({
+            success: true,
+            sessionId: session.id,
+            token: accessToken,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            user
+        });
     } catch (err) {
         console.error("Login error:", err);
         return res.status(500).json({ success: false, message: "Internal server error" });
     }
 });
 
+/* [OTP DISABLED]
 router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
     try {
         const { email, otp, role, forceLogout } = req.body;
         const normalizedEmail = String(email || "").trim().toLowerCase();
 
-        // ===================== TESTING MODE =====================
-        // When otp is the master test code, skip real verification.
-        // In production, bypass is strictly disabled.
         const isBypassOtp = process.env.NODE_ENV !== "production" &&
                             process.env.TESTING_MODE === "true" &&
                             String(otp).trim() === "123456";
@@ -108,7 +162,6 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
         let otpRecord = null;
 
         if (!isBypassOtp) {
-            // -- REAL OTP VERIFICATION (atomic consume prevents concurrent replay) --
             const hashedOtp = crypto.createHash("sha256").update(String(otp || "").trim()).digest("hex");
 
             const otpConsumed = await pool.query(
@@ -131,9 +184,7 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
         } else {
             console.log(`[TESTING MODE] Bypass OTP used for: ${normalizedEmail}`);
         }
-        // =========================================================
 
-        // Fetch user data for payload
         const userCheck = await pool.query(
             `SELECT s.*, r.room_number AS room_number
              FROM students s
@@ -148,7 +199,6 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
 
         const user = userCheck.rows[0];
 
-        // Check for session conflict before issuing tokens
         const conflict = await checkSessionConflict(req, "student", user.id, { forceLogout: Boolean(forceLogout) });
         if (conflict.hasConflict) {
             return res.status(409).json({
@@ -159,10 +209,8 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
             });
         }
 
-        // Deactivate older active sessions for this student on fresh login
         await deactivateUserSessions(user.id, "STUDENT");
 
-        // 1. Prepare session details
         const refreshTtl = getRefreshTokenExpiry("student");
         const refreshToken = generateRefreshToken();
         const refreshTokenHash = await hashRefreshToken(refreshToken);
@@ -170,7 +218,6 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
         const ipAddress = getClientIp(req);
         const userAgent = req.headers["user-agent"] || null;
 
-        // 2. Create user_session in DB
         const session = await createSession({
             actorId: user.id,
             actorType: "STUDENT",
@@ -182,7 +229,6 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
             machineId: req.body.machineId || null
         });
 
-        // 3. Generate short-lived Access Token containing sessionId
         const accessToken = generateAccessToken({
             id: user.id,
             email: user.email,
@@ -191,18 +237,15 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
             sessionId: session.id
         });
 
-        // Remove sensitive fields
         delete user.password;
         user.physical_room_id = user.room_number || user.physical_room_id;
         delete user.room_number;
         user.role = "student";
 
-        // Cleanup OTP record (skipped in testing bypass mode)
         if (otpRecord) {
             await pool.query("DELETE FROM otp_verification WHERE id = $1", [otpRecord.id]);
         }
 
-        // Set persistent HttpOnly cookies
         const cookieOpts = getCookieOptions(req, refreshTtl);
         res.cookie("token", accessToken, cookieOpts);
         res.cookie("accessToken", accessToken, cookieOpts);
@@ -221,6 +264,7 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
         return res.status(500).json({ success: false, message: "Internal server error" });
     }
 });
+*/
 
 /**
  * GET /api/auth/me - Validates existing student session and auto-refreshes token if needed
@@ -291,4 +335,3 @@ router.get("/me", async (req, res) => {
 });
 
 module.exports = router;
-
