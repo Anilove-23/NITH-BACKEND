@@ -38,7 +38,7 @@ router.post('/logout', async (req, res) => {
         }
 
         // Clear cookies with matching options
-        const cookieOpts = getCookieOptions(req);
+        const cookieOpts = getCookieOptions(req, null);
         res.clearCookie('token', cookieOpts);
         res.clearCookie('accessToken', cookieOpts);
         res.clearCookie('refreshToken', cookieOpts);

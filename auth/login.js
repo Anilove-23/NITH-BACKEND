@@ -26,17 +26,6 @@ router.post("/login", authLimiter, async (req, res) => {
         }
         const normalizedEmail = String(email || "").trim().toLowerCase();
 
-        // 1. Check for conflicting active sessions (e.g., student attempting login while admin is active)
-        const conflict = await checkSessionConflict(req, "student", null, { forceLogout: Boolean(forceLogout) });
-        if (conflict.hasConflict) {
-            return res.status(409).json({
-                success: false,
-                conflict: true,
-                currentRole: conflict.currentRole,
-                message: conflict.message
-            });
-        }
-
         const userCheck = await pool.query(
             `SELECT s.*, r.room_number AS room_number
              FROM students s
@@ -50,10 +39,21 @@ router.post("/login", authLimiter, async (req, res) => {
 
         const user = userCheck.rows[0];
 
-        // Verify password
+        // Verify password before checking/terminating any active session
         const isValidPassword = await bcrypt.compare(password, user.password);
         if (!isValidPassword) {
             return res.status(401).json({ success: false, message: "Invalid email or password" });
+        }
+
+        // Check for conflicting active sessions (e.g., authority or another student active)
+        const conflict = await checkSessionConflict(req, "student", user.id, { forceLogout: Boolean(forceLogout) });
+        if (conflict.hasConflict) {
+            return res.status(409).json({
+                success: false,
+                conflict: true,
+                currentRole: conflict.currentRole,
+                message: conflict.message
+            });
         }
 
         /* [OTP DISABLED] Direct login without OTP

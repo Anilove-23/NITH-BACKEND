@@ -176,17 +176,6 @@ router.post("/signup", authLimiter, async (req, res) => {
             return res.status(400).json({ success: false, message: "Valid academic year is required" });
         }
 
-        // Check for session conflicts
-        const conflict = await checkSessionConflict(req, "student", null, { forceLogout: Boolean(forceLogout) });
-        if (conflict.hasConflict) {
-            return res.status(409).json({
-                success: false,
-                conflict: true,
-                currentRole: conflict.currentRole,
-                message: conflict.message
-            });
-        }
-
         /* [OTP DISABLED] Skip email OTP registration grant check
         const { registrationGrant } = req.body;
         if (!registrationGrant || !/^[a-f0-9]{64}$/i.test(registrationGrant)) {
@@ -197,6 +186,17 @@ router.post("/signup", authLimiter, async (req, res) => {
         const existingUser = await pool.query("SELECT id FROM students WHERE email = $1 OR roll_no = $2 LIMIT 1", [normalizedEmail, rollno.trim()]);
         if (existingUser.rows.length > 0) {
             return res.status(409).json({ success: false, message: "Account with this email or roll number already exists. Please login." });
+        }
+
+        // Check for session conflicts after basic validation & duplicate check
+        const conflict = await checkSessionConflict(req, "student", null, { forceLogout: Boolean(forceLogout) });
+        if (conflict.hasConflict) {
+            return res.status(409).json({
+                success: false,
+                conflict: true,
+                currentRole: conflict.currentRole,
+                message: conflict.message
+            });
         }
 
         // Hash password

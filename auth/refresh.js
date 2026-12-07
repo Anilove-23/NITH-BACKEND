@@ -73,13 +73,15 @@ router.post('/refresh', authLimiter, async (req, res) => {
         } else {
             const auth = await pool.query('SELECT email, hostel, status, approved_by FROM authority WHERE id = $1', [session.actor_id]);
             const actor = auth.rows[0];
-            if (!actor || (actor.status !== 'chief-warden' && !actor.approved_by)) {
+            let normalizedRole = String(actor?.status || '').toLowerCase().replace(/[\s_]+/g, '-');
+            if (normalizedRole === 'attendent') normalizedRole = 'attendant';
+            if (!actor || (normalizedRole !== 'chief-warden' && !actor.approved_by)) {
                 return res.status(401).json({ success: false, message: 'Authority access revoked' });
             }
             userPayload.email = actor.email;
             userPayload.hostel = actor.hostel;
-            userPayload.status = actor.status;
-            userPayload.role = actor.status;
+            userPayload.status = normalizedRole;
+            userPayload.role = normalizedRole;
         }
 
         // Rotate refresh token

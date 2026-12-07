@@ -44,11 +44,13 @@ module.exports = async function auth(req, res, next) {
             if (session.actor_type === 'AUTHORITY' || session.actor_type === 'GUARD') {
                 const current = await pool.query('SELECT status, approved_by, hostel, hostel_id FROM authority WHERE id = $1', [decoded.id]);
                 const actor = current.rows[0];
-                if (!actor || (actor.status !== 'chief-warden' && !actor.approved_by)) {
+                let normalizedRole = String(actor?.status || '').toLowerCase().replace(/[\s_]+/g, '-');
+                if (normalizedRole === 'attendent') normalizedRole = 'attendant';
+                if (!actor || (normalizedRole !== 'chief-warden' && !actor.approved_by)) {
                     return res.status(401).json({ success: false, message: 'Authority access revoked' });
                 }
-                decoded.role = actor.status;
-                decoded.status = actor.status;
+                decoded.role = normalizedRole;
+                decoded.status = normalizedRole;
                 decoded.hostel = actor.hostel;
                 decoded.hostel_id = actor.hostel_id;
             }

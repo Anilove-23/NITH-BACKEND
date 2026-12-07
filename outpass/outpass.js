@@ -3,6 +3,7 @@ const router = express.Router();
 const crypto = require("crypto");
 const pool = require("../db/db");
 const auth = require("../middleware/middleware");
+const authorizeRoles = require("../middleware/authorizeRoles");
 const asyncHandler = require("../utils/asyncHandler");
 const ApiError = require("../utils/apiError");
 const ApiResponse = require("../utils/apiResponse");
@@ -40,6 +41,7 @@ router.post(
     "/create",
     auth,
     outpassCreateLimiter,
+    authorizeRoles("student"),
     asyncHandler(async (req, res) => {
         const {
             outpass_type,
@@ -400,8 +402,8 @@ const getMyOutpassesHandler = asyncHandler(async (req, res) => {
     );
 });
 
-router.get("/my", auth, getMyOutpassesHandler);
-router.get("/me", auth, getMyOutpassesHandler);
+router.get("/my", auth, authorizeRoles("student"), getMyOutpassesHandler);
+router.get("/me", auth, authorizeRoles("student"), getMyOutpassesHandler);
 
 /*
 =================================================
@@ -412,6 +414,7 @@ GET /api/outpass/active or GET /api/outpasses/active
 router.get(
     "/active",
     auth,
+    authorizeRoles("student"),
     asyncHandler(async (req, res) => {
         const studentId = req.user?.id;
 
@@ -544,8 +547,8 @@ const cancelOutpassHandler = asyncHandler(async (req, res) => {
     }
 });
 
-router.patch("/cancel/:id", auth, cancelOutpassHandler);
-router.put("/:id/cancel", auth, cancelOutpassHandler);
+router.patch("/cancel/:id", auth, authorizeRoles("student"), cancelOutpassHandler);
+router.put("/:id/cancel", auth, authorizeRoles("student"), cancelOutpassHandler);
 
 /*
 =================================================
@@ -556,6 +559,7 @@ GET /api/outpass/:id
 router.get(
     "/:id",
     auth,
+    authorizeRoles("student"),
     asyncHandler(async (req, res) => {
         const { id } = req.params;
         const studentId = req.user?.id;

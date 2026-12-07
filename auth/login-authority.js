@@ -149,8 +149,13 @@ router.get("/me", async (req, res) => {
         }
 
         const user = authResult.rows[0];
-        let normalizedRole = user.status.toLowerCase().replace(/[\s_]+/g, "-");
+        let normalizedRole = String(user.status || "").toLowerCase().replace(/[\s_]+/g, "-");
         if (normalizedRole === "attendent") normalizedRole = "attendant";
+
+        if (normalizedRole !== "chief-warden" && !user.approved_by) {
+            return res.status(401).json({ success: false, message: "Authority access revoked" });
+        }
+
         user.status = normalizedRole;
         user.role = normalizedRole;
 

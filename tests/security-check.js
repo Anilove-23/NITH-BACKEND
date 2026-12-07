@@ -170,6 +170,29 @@ describe('4. Input Validation & Error Handling', () => {
         assert.equal(res.status, 400, 'Server should return 400 when required fields are missing');
         assert.equal(res.body.success, false);
     });
+
+    it('rejects /api/auth/me and /api/authority/me without active session cookies (401)', async () => {
+        const studentMe = await makeRequest('/api/auth/me');
+        const authorityMe = await makeRequest('/api/authority/me');
+
+        assert.equal(studentMe.status, 401);
+        assert.equal(authorityMe.status, 401);
+    });
+
+    it('rejects invalid credentials cleanly even when forceLogout is true (401)', async () => {
+        const res = await makeRequest('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                email: 'nonexistent@nith.ac.in',
+                password: 'wrongpassword',
+                forceLogout: true
+            })
+        });
+
+        assert.equal(res.status, 401);
+        assert.equal(res.body.success, false);
+    });
 });
 
 describe('5. CSRF Origin Verification Defense', () => {
