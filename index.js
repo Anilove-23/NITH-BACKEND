@@ -15,7 +15,7 @@ const students = require("./authority/students.js");
 const chiefWarden = require("./authority/chiefWarden.js");
 const outpass = require("./outpass/outpass.js");
 const guard = require("./guard/guard.js");
-const hostelGuard = require("./guard/hostelGuard.js");
+// [HOSTEL GUARD DISABLED] const hostelGuard = require("./guard/hostelGuard.js");
 const pool = require("./db/db");
 const logger = require("./utils/logger");
 const auth = require("./middleware/middleware");
@@ -144,7 +144,7 @@ app.use("/api/students", students);
 app.use("/api/guard", guard);
 
 // Hostel guard routes
-app.use("/api/guard", hostelGuard);
+// [HOSTEL GUARD DISABLED] app.use("/api/guard", hostelGuard);
 
 // Hostels & helper routes
 app.get("/api/hostels", async (req, res) => {

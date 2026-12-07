@@ -183,7 +183,7 @@ router.post(
             // =================================================
             // DETERMINE HOSTEL STATUS (for skip logic)
             // =================================================
-            // Fetch student year and current hostel status
+            /* [HOSTEL GUARD DISABLED]
             const studentYearRes = await client.query(
                 `SELECT s.current_year,
                         COALESCE(
@@ -204,6 +204,9 @@ router.post(
             // Non-first-year students who are already outside hostel: auto-skip hostel exit
             // The new outpass starts with hostel_std_status = 'Out' + auto hostel_visit_log entry
             const autoExitHostel = !isFirstYear && currentHostelStatus === "Out";
+            */
+            const isFirstYear = false;
+            const autoExitHostel = false;
 
 
             // =================================================
@@ -314,8 +317,7 @@ router.post(
 
             const insertResult = await client.query(insertQuery, insertValues);
 
-            // If student was already outside hostel (non-1st-year auto-bypass),
-            // create a hostel_visit_log row marking the exit as auto-generated.
+            /* [HOSTEL GUARD DISABLED]
             if (autoExitHostel) {
                 await client.query(
                     `INSERT INTO hostel_visit_log
@@ -324,6 +326,7 @@ router.post(
                     [outpassId, studentId, student.hostel_id]
                 );
             }
+            */
 
             await client.query("COMMIT");
 

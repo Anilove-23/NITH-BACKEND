@@ -313,9 +313,13 @@ router.post("/devices", authenticateAdmin, async (req, res) => {
         const id = crypto.randomUUID();
         const activationCode = generateActivationCode();
         const deviceName = device_name || "Main Gate Terminal";
-        const guardType = guard_type === "HOSTEL_GATE" ? "HOSTEL_GATE" : "MAIN_GATE";
-        const gateLocation = gate || (guardType === "HOSTEL_GATE" ? "Hostel Gate" : "Main Gate");
-        const assignedHostelId = guardType === "HOSTEL_GATE" ? (hostel_id || null) : null;
+        // [HOSTEL GUARD DISABLED] Hostel-level guard creation disabled; default all terminals to MAIN_GATE
+        // const guardType = guard_type === "HOSTEL_GATE" ? "HOSTEL_GATE" : "MAIN_GATE";
+        // const gateLocation = gate || (guardType === "HOSTEL_GATE" ? "Hostel Gate" : "Main Gate");
+        // const assignedHostelId = guardType === "HOSTEL_GATE" ? (hostel_id || null) : null;
+        const guardType = "MAIN_GATE";
+        const gateLocation = gate || "Main Gate";
+        const assignedHostelId = null;
 
         await pool.query(
             `INSERT INTO guard_devices 

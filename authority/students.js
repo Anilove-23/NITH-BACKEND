@@ -750,13 +750,14 @@ router.post(
                         UPDATE outpass o
                         SET
                             std_status = 'Out',
+                            hostel_std_status = 'Out',
                             updated_at = CURRENT_TIMESTAMP
                         WHERE
                             o.id = ANY($1::text[])
                             AND o.outp_status = 'Approved'
                             AND o.is_active = true
                             AND o.std_status = 'In'
-                            AND o.hostel_std_status = 'Out'
+                            -- [HOSTEL GUARD DISABLED] AND o.hostel_std_status = 'Out'
                             AND o.departure_datetime <= NOW()
                             AND o.arrival_datetime >= NOW()
                             AND EXISTS (SELECT 1 FROM students scope_student WHERE scope_student.id = o.student_id AND ($4::boolean OR scope_student.hostel_id = $5::uuid))
@@ -804,7 +805,9 @@ router.post(
                         UPDATE outpass o
                         SET
                             std_status = 'In',
-                            is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END,
+                            hostel_std_status = 'In',
+                            -- [HOSTEL GUARD DISABLED] is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END,
+                            is_active = false,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE
                             o.id = ANY($1::text[])

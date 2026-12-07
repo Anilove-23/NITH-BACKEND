@@ -141,7 +141,7 @@ router.post(
 
             if (action === "exit") {
                 if (outpass.outp_status !== "Approved" || !outpass.is_active ||
-                    outpass.hostel_std_status !== "Out" ||
+                    /* [HOSTEL GUARD DISABLED] outpass.hostel_std_status !== "Out" || */
                     new Date(outpass.departure_datetime) > new Date() ||
                     new Date(outpass.arrival_datetime) < new Date()) {
                     throw new ApiError(409, "Outpass is not valid for campus exit");
@@ -207,7 +207,8 @@ router.post(
 
                 await client.query(
                     `UPDATE outpass
-                     SET std_status = 'In', is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END, updated_at = CURRENT_TIMESTAMP
+                     SET std_status = 'In', hostel_std_status = 'In', is_active = false, updated_at = CURRENT_TIMESTAMP
+                     /* [HOSTEL GUARD DISABLED] is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END */
                      WHERE id = $1;`,
                     [outpass.id]
                 );
@@ -299,7 +300,7 @@ router.post(
             }
 
             if (targetAction === "exit") {
-                if (!outpass.is_active || outpass.hostel_std_status !== "Out" ||
+                if (!outpass.is_active || /* [HOSTEL GUARD DISABLED] outpass.hostel_std_status !== "Out" || */
                     new Date(outpass.departure_datetime) > new Date() ||
                     new Date(outpass.arrival_datetime) < new Date()) {
                     throw new ApiError(409, "Outpass is not valid for campus exit");
@@ -316,7 +317,7 @@ router.post(
 
                 await client.query(
                     `UPDATE outpass
-                     SET std_status = 'Out', updated_at = CURRENT_TIMESTAMP
+                     SET std_status = 'Out', hostel_std_status = 'Out', updated_at = CURRENT_TIMESTAMP
                      WHERE id = $1;`,
                     [outpass.id]
                 );
@@ -374,7 +375,8 @@ router.post(
 
                 await client.query(
                     `UPDATE outpass
-                     SET std_status = 'In', is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END, updated_at = CURRENT_TIMESTAMP
+                     SET std_status = 'In', hostel_std_status = 'In', is_active = false, updated_at = CURRENT_TIMESTAMP
+                     /* [HOSTEL GUARD DISABLED] is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END */
                      WHERE id = $1;`,
                     [outpass.id]
                 );
@@ -512,7 +514,7 @@ router.post(
 
                     if (action === "exit") {
                         if (outpass.std_status === "In" && outpass.outp_status === "Approved" &&
-                            outpass.is_active && outpass.hostel_std_status === "Out" &&
+                            outpass.is_active && /* [HOSTEL GUARD DISABLED] outpass.hostel_std_status === "Out" && */
                             actionedAt >= new Date(outpass.departure_datetime) &&
                             actionedAt <= new Date(outpass.arrival_datetime)) {
                             await client.query(
@@ -543,7 +545,8 @@ router.post(
 
                             await client.query(
                                 `UPDATE outpass
-                                 SET std_status = 'In', is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END, updated_at = CURRENT_TIMESTAMP
+                                 SET std_status = 'In', hostel_std_status = 'In', is_active = false, updated_at = CURRENT_TIMESTAMP
+                                 /* [HOSTEL GUARD DISABLED] is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END */
                                  WHERE id = $1;`,
                                 [outpass_id]
                             );
