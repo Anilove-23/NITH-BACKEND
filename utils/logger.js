@@ -76,6 +76,22 @@ function formatMessage(level, tag, message, context = null) {
     return entry;
 }
 
+function sanitizeUrlForLog(rawUrl) {
+    if (!rawUrl) return rawUrl;
+    const qIdx = rawUrl.indexOf("?");
+    if (qIdx === -1) return rawUrl;
+    const base = rawUrl.slice(0, qIdx);
+    const params = new URLSearchParams(rawUrl.slice(qIdx + 1));
+    const sensitive = new Set(["token", "accesstoken", "refreshtoken", "device_token", "activation_code", "password", "otp"]);
+    for (const key of [...params.keys()]) {
+        if (sensitive.has(key.toLowerCase())) {
+            params.set(key, "[REDACTED]");
+        }
+    }
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
+}
+
 const logger = {
     /**
      * Standard Informational Log
@@ -161,16 +177,17 @@ const logger = {
     requestMiddleware: () => {
         return (req, res, next) => {
             const start = performance.now();
-            const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress || req.ip || "unknown";
+            const ip = req.ip || req.socket?.remoteAddress || "unknown";
+            const safeUrl = sanitizeUrlForLog(req.originalUrl || req.url);
 
             res.on("finish", () => {
                 const durationMs = (performance.now() - start).toFixed(2);
                 const statusCode = res.statusCode;
-                const logMessage = `${req.method} ${req.originalUrl || req.url} -> ${statusCode} (${durationMs}ms) [IP: ${ip}]`;
+                const logMessage = `${req.method} ${safeUrl} -> ${statusCode} (${durationMs}ms) [IP: ${ip}]`;
 
                 const reqContext = {
                     method: req.method,
-                    url: req.originalUrl || req.url,
+                    url: safeUrl,
                     status: statusCode,
                     durationMs: parseFloat(durationMs),
                     ip,

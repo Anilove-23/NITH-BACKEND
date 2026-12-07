@@ -171,6 +171,9 @@ router.post("/signup", authLimiter, async (req, res) => {
         if (!department || typeof department !== "string" || !department.trim()) {
             return res.status(400).json({ success: false, message: "Department is required" });
         }
+        if (!degree_type || typeof degree_type !== "string" || !degree_type.trim()) {
+            return res.status(400).json({ success: false, message: "Degree type is required" });
+        }
         const currentYear = Number(academic_year);
         if (!Number.isInteger(currentYear) || currentYear < 1 || currentYear > 5) {
             return res.status(400).json({ success: false, message: "Valid academic year is required" });
@@ -242,7 +245,7 @@ router.post("/signup", authLimiter, async (req, res) => {
                 `INSERT INTO students
                 (id, name, email, password, phone, hostel, hostel_id, physical_room_id, department, roll_no, degree_type, academic_year, current_year)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-                [studentId, name.trim(), normalizedEmail, hashedPassword, phone.trim(), hostelRecord.name, hostelRecord.id, roomRecord.id, department.trim(), rollno.trim(), degree_type, academic_year, currentYear]
+                [studentId, name.trim(), normalizedEmail, hashedPassword, phone.trim(), hostelRecord.name, hostelRecord.id, roomRecord.id, department.trim(), rollno.trim(), degree_type.trim(), academic_year, currentYear]
             );
 
             await client.query("COMMIT");

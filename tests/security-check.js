@@ -73,6 +73,12 @@ describe('1. Unauthenticated Endpoint Protection', () => {
         assert.equal(res.status, 401);
         assert.equal(res.body.reason, 'NO_CREDENTIALS');
     });
+
+    it('rejects guard device credentials passed via URL query string (401)', async () => {
+        const res = await makeRequest('/api/guard/monitor?device_id=fake-id&device_token=secret&fingerprint_hash=abc');
+        assert.equal(res.status, 401);
+        assert.equal(res.body.reason, 'NO_CREDENTIALS');
+    });
 });
 
 describe('2. Token Integrity & Signature Verification', () => {

@@ -580,7 +580,15 @@ router.get(
     "/dayscholar",
     asyncHandler(async (req, res) => {
         const scholars = await pool.query(
-            `SELECT * FROM day_scholar ORDER BY name ASC LIMIT 1000;`
+            `SELECT ds.*,
+                    (SELECT dsl.direction
+                     FROM day_scholar_log dsl
+                     WHERE dsl.day_scholar_id = ds.id
+                     ORDER BY dsl.timestamp DESC
+                     LIMIT 1) AS last_direction
+             FROM day_scholar ds
+             ORDER BY ds.name ASC
+             LIMIT 1000;`
         );
         return res.status(200).json(scholars.rows);
     })
@@ -614,6 +622,7 @@ router.post(
             throw new ApiError(400, "Invalid request data. direction must be ENTRY or EXIT.");
         }
 
+        const gateName = req.guardDevice?.gate || "Main Gate";
         const id = crypto.randomUUID();
         const newLog = await pool.query(
             `INSERT INTO day_scholar_log (id, day_scholar_id, direction, gate)
@@ -621,7 +630,7 @@ router.post(
              JOIN students s ON s.id = ds.student_id
              WHERE ds.id = $2 AND s.residency_type = 'DAY_SCHOLAR'
              RETURNING *;`,
-            [id, scholar_id, direction, "Main Gate"]
+            [id, scholar_id, direction, gateName]
         );
         if (newLog.rowCount !== 1) throw new ApiError(403, "Student is not registered as an eligible day scholar");
 

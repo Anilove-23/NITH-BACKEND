@@ -12,10 +12,10 @@ const { getClientIp, verifyDeviceToken } = require("../utils/authHelpers");
  *   - 'x-device-token': Cryptographic device secret token issued upon activation
  */
 const verifyGuardDevice = asyncHandler(async (req, res, next) => {
-    // Check headers, or fallback to body/query
-    const deviceId = req.headers["x-device-id"] || req.body?.device_id || req.query?.device_id;
-    const fingerprintHash = req.headers["x-device-fingerprint"] || req.body?.fingerprint_hash || req.query?.fingerprint_hash;
-    const deviceToken = req.headers["x-device-token"] || req.body?.device_token || req.query?.device_token;
+    // Check headers or request body (never accept secrets in URL query parameters)
+    const deviceId = req.headers["x-device-id"] || req.body?.device_id;
+    const fingerprintHash = req.headers["x-device-fingerprint"] || req.body?.fingerprint_hash;
+    const deviceToken = req.headers["x-device-token"] || req.body?.device_token;
 
     const clientIp = getClientIp(req) || "127.0.0.1";
 
