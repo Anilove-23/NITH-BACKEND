@@ -1,7 +1,8 @@
 const rateLimit = require("express-rate-limit");
 const { ipKeyGenerator } = require('express-rate-limit');
 const RedisRateStore = require('./redisRateStore');
-const storeFor = name => process.env.NODE_ENV === 'production' ? new RedisRateStore(name) : undefined;
+const HAS_REDIS = Boolean(process.env.REDIS_URL || process.env.REDIS_TLS_URL);
+const storeFor = name => (process.env.NODE_ENV === 'production' && HAS_REDIS) ? new RedisRateStore(name) : undefined;
 
 // Key generator helper that isolates rate limits by user identifier rather than shared campus NAT IP
 function getIdentityKey(req, prefix, fallbackFields = []) {

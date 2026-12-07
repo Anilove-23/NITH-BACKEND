@@ -11,7 +11,7 @@ const os = require("os");
 const logger = require("./utils/logger");
 
 if (cluster.isPrimary || cluster.isMaster) {
-    require('./queues/durableOtp').startOtpDispatcher();
+    // [OTP DISABLED] require('./queues/durableOtp').startOtpDispatcher();
     const numCPUs = process.env.WEB_CONCURRENCY 
         ? parseInt(process.env.WEB_CONCURRENCY, 10) 
         : Math.max(1, os.cpus().length);
