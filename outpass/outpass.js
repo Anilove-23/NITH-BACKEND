@@ -19,7 +19,7 @@ function getISTDateParts(d) {
         day: "2-digit",
         hour: "2-digit",
         minute: "2-digit",
-        hour12: false
+        hourCycle: "h23"
     });
     const parts = formatter.formatToParts(d);
     const map = {};
@@ -59,7 +59,7 @@ router.post(
             throw new ApiError(401, "Unauthorized: Student identity missing");
         }
 
-        if (!outpass_type || !parent_contact) {
+        if (typeof outpass_type !== "string" || !outpass_type.trim() || typeof parent_contact !== "string" || !parent_contact.trim()) {
             throw new ApiError(400, "Required fields are missing: outpass_type and parent_contact are required");
         }
 
@@ -128,8 +128,8 @@ router.post(
             // =================================================
             // AUTO HANDLE LOCAL OUTPASS / VALIDATE PURPOSE
             // =================================================
-            const trimmedPlace = place_of_visit?.trim();
-            const trimmedPurpose = purpose?.trim();
+            const trimmedPlace = typeof place_of_visit === "string" ? place_of_visit.trim() : "";
+            const trimmedPurpose = typeof purpose === "string" ? purpose.trim() : "";
 
             const finalPlace = isLocalOutpass ? (trimmedPlace || "Local") : trimmedPlace;
             const finalPurpose = isLocalOutpass ? (trimmedPurpose || "Local Visit") : trimmedPurpose;
@@ -141,7 +141,7 @@ router.post(
                 );
             }
 
-            if (is_emergency && (!purpose || purpose.trim() === "")) {
+            if (is_emergency && !trimmedPurpose) {
                 throw new ApiError(400, "Purpose is required for emergency outpass.");
             }
 
@@ -242,11 +242,11 @@ router.post(
                 }
             }
 
-            if (isLocalOutpass) {
-                if (!departure || !arrival) {
-                    throw new ApiError(400, "Departure and arrival times are required for Local outpass.");
-                }
+            if (!departure || !arrival) {
+                throw new ApiError(400, "Departure and arrival times are required.");
+            }
 
+            if (isLocalOutpass) {
                 const departureIST = getISTDateParts(departure);
                 const arrivalIST = getISTDateParts(arrival);
 
@@ -284,7 +284,7 @@ router.post(
                     purpose,
                     departure_datetime,
                     arrival_datetime,
-                    parent_contact,
+                    parent_contact.trim(),
                     outp_status,
                     std_status,
                     hostel_std_status,
@@ -307,7 +307,7 @@ router.post(
                 finalPurpose,
                 departure?.toISOString() ?? null,
                 arrival?.toISOString() ?? null,
-                parent_contact,
+                parent_contact.trim(),
                 autoExitHostel ? "Out" : "In",   // hostel_std_status
                 is_emergency
             ];
