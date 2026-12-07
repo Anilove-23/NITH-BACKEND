@@ -3,7 +3,7 @@ const ApiError = require("../utils/apiError");
 const normalizeRole = (role) => {
     if (!role) return "";
     const lower = role.toLowerCase().replace(/[_-]/g, "");
-    if (lower === "attendant" || lower === "attendent") return "attendent";
+    if (lower === "attendant" || lower === "attendent") return "attendant";
     if (lower === "chiefwarden") return "chief-warden";
     return lower;
 };

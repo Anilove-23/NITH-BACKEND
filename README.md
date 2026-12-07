@@ -8,6 +8,18 @@
 
 The central REST API and database orchestration engine powering the **NIT Hamirpur Digital Hostel & Gate Pass Management System**. It manages student registrations, email OTP verifications, multi-tiered authority workflows (Chief Warden, Warden, Attendant), offline-first guard device activations, and real-time gate log synchronization.
 
+Before deploying the audit fixes, apply these migrations to the target database, in order:
+
+```powershell
+npm run db:migrate:sync-feed
+npm run db:migrate:day-scholar
+npm run db:migrate:email-outbox
+```
+
+The sync feed migration must precede the new guard clients. Existing day-scholar rows have no `student_id` and require review and linkage before they can log movements. Existing timestamp columns have mixed or unconfirmed semantics; no automatic timezone conversion is included. Production authentication rate limits require `REDIS_URL` to point to a shared Redis instance.
+
+After confirming the timezone used by historical `outpass` deadline values, run `npm run db:migrate:outpass-time` with `LEGACY_TIMESTAMP_TIMEZONE` set to `UTC` or `Asia/Kolkata` before deploying the new outpass writer. Do not use this migration for mixed historical data; reconcile those rows first. Historical `visit_log` timestamps also need a separate provenance review before conversion.
+
 ---
 
 ### 🌐 Related Repositories in the NITH Ecosystem

@@ -19,28 +19,22 @@ async function resolveHostel(clientOrPool, user) {
 
     if (role === "warden") {
         const res = await clientOrPool.query(
-            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status = 'warden' LIMIT 1`,
+            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status = 'warden' AND approved_by = true LIMIT 1`,
             [user.id]
         );
         if (res.rows.length > 0) {
             return { hostel: res.rows[0].hostel, hostelId: res.rows[0].hostel_id };
-        }
-        if (user.hostel) {
-            return { hostel: user.hostel, hostelId: user.hostel_id || null };
         }
         throw new ApiError(404, "Warden hostel mapping not found");
     }
 
     if (role === "attendant" || role === "attendent") {
         const res = await clientOrPool.query(
-            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status = 'attendent' LIMIT 1`,
+            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status IN ('attendent', 'attendant') AND approved_by = true LIMIT 1`,
             [user.id]
         );
         if (res.rows.length > 0) {
             return { hostel: res.rows[0].hostel, hostelId: res.rows[0].hostel_id };
-        }
-        if (user.hostel) {
-            return { hostel: user.hostel, hostelId: user.hostel_id || null };
         }
         throw new ApiError(404, "Attendant hostel mapping not found");
     }
@@ -96,7 +90,7 @@ router.get(
             if (hostelInfo && hostelInfo.hostel && profile.hostel !== hostelInfo.hostel) {
                 throw new ApiError(403, `Access denied: Student is assigned to ${profile.hostel}, outside your assigned hostel (${hostelInfo.hostel})`);
             }
-        } else if (userRole === "chiefwarden" || userRole === "guard") {
+        } else if (userRole === "chiefwarden") {
             // Full institutional access granted
         } else {
             throw new ApiError(403, "Access denied: Unauthorized role");
@@ -148,14 +142,14 @@ GET /api/students/search?q=
 router.get(
     "/search",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const q = (req.query.q || "").trim();
         if (!q || q.length < 2) {
             throw new ApiError(400, "Search query must be at least 2 characters");
         }
 
-        const hostelInfo = await resolveHostel(pool, req.user).catch(() => null);
+        const hostelInfo = await resolveHostel(pool, req.user);
         let query = `SELECT id, name, roll_no, department, hostel
                      FROM students
                      WHERE (name ILIKE $1 OR roll_no ILIKE $1)`;
@@ -185,7 +179,7 @@ POST /api/students/search
 router.post(
     "/search",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { name, roll_no } = req.body;
         const page = parseInt(req.query.page, 10) || 1;
@@ -196,7 +190,7 @@ router.post(
             throw new ApiError(400, "Provide either name or roll number");
         }
 
-        const hostelInfo = await resolveHostel(pool, req.user).catch(() => null);
+        const hostelInfo = await resolveHostel(pool, req.user);
 
         const conditions = [];
         const values = [];
@@ -288,15 +282,23 @@ router.get(
             throw new ApiError(400, "Query must be at least 2 characters");
         }
 
+        const hostelInfo = await resolveHostel(pool, req.user);
+        const params = [`%${q}%`];
+        let scopeSql = "";
+        if (hostelInfo && hostelInfo.hostel) {
+            params.push(hostelInfo.hostel);
+            scopeSql = ` AND s.hostel = $${params.length}`;
+        }
+
         const result = await pool.query(
             `SELECT s.id, s.name, s.roll_no, s.department, s.hostel, s.hostel_id,
                     r.id AS room_id, r.room_number, r.room_type AS room_status
              FROM students s
              LEFT JOIN room r ON s.physical_room_id = r.id
-             WHERE s.name ILIKE $1 OR s.roll_no ILIKE $1
+             WHERE (s.name ILIKE $1 OR s.roll_no ILIKE $1)${scopeSql}
              ORDER BY s.name ASC
              LIMIT 20`,
-            [`%${q}%`]
+            params
         );
 
         const students = result.rows.map((row) => ({
@@ -330,7 +332,7 @@ POST /api/students/range
 router.post(
     "/range",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { departure_datetime, arrival_datetime } = req.body;
 
@@ -340,6 +342,11 @@ router.post(
 
         if (!departure_datetime || !arrival_datetime) {
             throw new ApiError(400, "Provide departure_datetime and arrival_datetime");
+        }
+        const depDate = new Date(departure_datetime);
+        const arrDate = new Date(arrival_datetime);
+        if (isNaN(depDate.getTime()) || isNaN(arrDate.getTime())) {
+            throw new ApiError(400, "Invalid departure_datetime or arrival_datetime");
         }
 
         const hostelInfo = await resolveHostel(pool, req.user);
@@ -431,7 +438,7 @@ POST /api/students/hostel-status
 router.post(
     "/hostel-status",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { outp_status } = req.body;
         const page = parseInt(req.query.page, 10) || 1;
@@ -534,7 +541,7 @@ POST /api/students/status
 router.post(
     "/status",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { outp_status } = req.body;
         const page = parseInt(req.query.page, 10) || 1;
@@ -633,7 +640,7 @@ GET /api/students/outpass/:id
 router.get(
     "/outpass/:id",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { id } = req.params;
 
@@ -711,12 +718,12 @@ POST /api/students/bulk-record-entry
 router.post(
     "/bulk-record-entry",
     auth,
-    authorizeRoles("warden", "chief-warden", "guard", "attendent"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { outpass_ids, action, gate } = req.body;
         const guardId = req.user?.id;
 
-        if (!Array.isArray(outpass_ids) || outpass_ids.length === 0) {
+        if (!Array.isArray(outpass_ids) || outpass_ids.length === 0 || outpass_ids.length > 100) {
             throw new ApiError(400, "No outpasses selected");
         }
 
@@ -725,6 +732,9 @@ router.post(
         }
 
         const ids = [...new Set(outpass_ids.map(String))];
+        const globalAccess = String(req.user.role || '').toLowerCase() === 'chief-warden';
+        const hostelId = req.user.hostel_id || null;
+        if (!globalAccess && !hostelId) throw new ApiError(403, "Hostel assignment required");
         const client = await pool.connect();
 
         try {
@@ -744,7 +754,12 @@ router.post(
                         WHERE
                             o.id = ANY($1::text[])
                             AND o.outp_status = 'Approved'
-                            AND o.std_status IS DISTINCT FROM 'Out'
+                            AND o.is_active = true
+                            AND o.std_status = 'In'
+                            AND o.hostel_std_status = 'Out'
+                            AND o.departure_datetime <= NOW()
+                            AND o.arrival_datetime >= NOW()
+                            AND EXISTS (SELECT 1 FROM students scope_student WHERE scope_student.id = o.student_id AND ($4::boolean OR scope_student.hostel_id = $5::uuid))
                         RETURNING o.id AS outpass_id, o.student_id
                     ),
                     inserted AS (
@@ -772,7 +787,7 @@ router.post(
                     FROM updated u
                     JOIN students s ON s.id = u.student_id;
                     `,
-                    [ids, gate || "Main Gate", guardId]
+                    [ids, gate || "Main Gate", guardId, globalAccess, hostelId]
                 );
 
                 processed = result.rows.map((row) => ({
@@ -789,11 +804,12 @@ router.post(
                         UPDATE outpass o
                         SET
                             std_status = 'In',
-                            is_active = false,
+                            is_active = CASE WHEN hostel_std_status = 'In' THEN false ELSE true END,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE
                             o.id = ANY($1::text[])
                             AND o.std_status = 'Out'
+                            AND EXISTS (SELECT 1 FROM students scope_student WHERE scope_student.id = o.student_id AND ($3::boolean OR scope_student.hostel_id = $4::uuid))
                         RETURNING o.id AS outpass_id, o.student_id
                     ),
                     latest_visit AS (
@@ -822,7 +838,7 @@ router.post(
                     FROM updated u
                     JOIN students s ON s.id = u.student_id;
                     `,
-                    [ids, guardId]
+                    [ids, guardId, globalAccess, hostelId]
                 );
 
                 processed = result.rows.map((row) => ({
@@ -841,8 +857,8 @@ router.post(
 
             if (remainingIds.length > 0) {
                 const statusResult = await client.query(
-                    `SELECT id, outp_status, std_status FROM outpass WHERE id = ANY($1::text[]);`,
-                    [remainingIds]
+                    `SELECT o.id, o.outp_status, o.std_status FROM outpass o JOIN students s ON s.id = o.student_id WHERE o.id = ANY($1::text[]) AND ($2::boolean OR s.hostel_id = $3::uuid);`,
+                    [remainingIds, globalAccess, hostelId]
                 );
 
                 const statusMap = new Map(statusResult.rows.map((row) => [row.id, row]));
@@ -1013,11 +1029,12 @@ router.post(
 
         const { id: hostelId, name: hostelName } = hostelRecord.rows[0];
 
+        const normalizedEmail = String(email).trim().toLowerCase();
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
 
         const existingAttendant = await pool.query(
-            `SELECT id, email FROM authority WHERE hostel_id = $1 AND status = 'attendent' LIMIT 1;`,
+            `SELECT id, email FROM authority WHERE hostel_id = $1 AND status IN ('attendent', 'attendant') LIMIT 1;`,
             [hostelId]
         );
 
@@ -1026,27 +1043,42 @@ router.post(
 
             const dupCheck = await pool.query(
                 `SELECT id FROM authority WHERE email = $1 AND id <> $2;`,
-                [email, attendantId]
+                [normalizedEmail, attendantId]
             );
 
             if (dupCheck.rowCount > 0) {
                 throw new ApiError(409, "Email is already in use by another authority account");
             }
 
-            const updated = await pool.query(
-                `UPDATE authority
-                 SET name = $1, email = $2, phone = $3, password = $4, approved_by = true
-                 WHERE id = $5
-                 RETURNING id, name, email, phone, hostel, status;`,
-                [name, email, phone, hashedPassword, attendantId]
-            );
+            const client = await pool.connect();
+            let updated;
+            try {
+                await client.query("BEGIN");
+                updated = await client.query(
+                    `UPDATE authority
+                     SET name = $1, email = $2, phone = $3, password = $4, approved_by = true
+                     WHERE id = $5
+                     RETURNING id, name, email, phone, hostel, status;`,
+                    [name.trim(), normalizedEmail, phone.trim(), hashedPassword, attendantId]
+                );
+                await client.query(
+                    "UPDATE user_session SET is_active = false, refresh_token_hash = NULL, logout_time = NOW() WHERE actor_id = $1 AND actor_type = 'AUTHORITY' AND is_active = true",
+                    [attendantId]
+                );
+                await client.query("COMMIT");
+            } catch (err) {
+                await client.query("ROLLBACK");
+                throw err;
+            } finally {
+                client.release();
+            }
 
             return res.status(200).json(
                 new ApiResponse(200, updated.rows[0], "Attendant updated successfully")
             );
         }
 
-        const dupCheck = await pool.query(`SELECT id FROM authority WHERE email = $1;`, [email]);
+        const dupCheck = await pool.query(`SELECT id FROM authority WHERE email = $1;`, [normalizedEmail]);
         if (dupCheck.rowCount > 0) {
             throw new ApiError(409, "Email already exists");
         }
@@ -1056,7 +1088,7 @@ router.post(
             `INSERT INTO authority (id, name, email, password, phone, hostel, hostel_id, status, approved_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'attendent', true)
              RETURNING id, name, email, phone, hostel, status;`,
-            [newId, name, email, hashedPassword, phone, hostelName, hostelId]
+            [newId, name.trim(), normalizedEmail, hashedPassword, phone.trim(), hostelName, hostelId]
         );
 
         return res.status(201).json(

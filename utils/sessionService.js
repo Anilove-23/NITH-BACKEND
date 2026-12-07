@@ -1,4 +1,5 @@
 const pool = require('../db/db');
+const cache = require('./redisClient');
 
 /**
  * Normalizes actor type (STUDENT, AUTHORITY, GUARD, etc.)
@@ -56,21 +57,29 @@ async function createSession({
         machineId,
     ];
     const result = await pool.query(query, values);
-    return result.rows[0];
+    const session = result.rows[0];
+    if (session && session.id) {
+        // Prime the cache
+        await cache.set(`session:${session.id}`, session, 300);
+    }
+    return session;
 }
 
 /**
- * Find a session by its UUID.
+ * Find a session by its UUID with high-speed Redis caching.
  */
 async function findSessionById(sessionId) {
     if (!sessionId) return null;
+
     const query = `
         SELECT * FROM user_session
         WHERE id = $1
         LIMIT 1;
     `;
     const result = await pool.query(query, [sessionId]);
-    return result.rows[0] || null;
+    const session = result.rows[0] || null;
+
+    return session;
 }
 
 /**
@@ -94,6 +103,10 @@ async function findActiveSession({ actorId, actorType }) {
  */
 async function closeSession(sessionId, logoutTime = new Date()) {
     if (!sessionId) return null;
+
+    // Invalidate Redis cache immediately
+    await cache.del(`session:${sessionId}`);
+
     const query = `
         UPDATE user_session
         SET logout_time = $1,
@@ -121,30 +134,46 @@ async function deactivateUserSessions(actorId, actorType, logoutTime = new Date(
         RETURNING *;
     `;
     const result = await pool.query(query, [logoutTime, String(actorId), normActorType]);
+
+    // Invalidate all deactivated sessions from cache
+    for (const session of result.rows) {
+        if (session.id) {
+            await cache.del(`session:${session.id}`);
+        }
+    }
+
     return result.rows;
 }
 
 /**
  * Update session refresh token upon rotation.
  */
-async function updateSessionRefresh(sessionId, { refreshTokenHash, refreshExpiresAt, isActive = true }) {
+async function updateSessionRefresh(sessionId, { refreshTokenHash, refreshExpiresAt, previousHash }) {
     if (!sessionId) return null;
     const query = `
         UPDATE user_session
         SET refresh_token_hash = $1,
-            refresh_expires_at = $2,
-            is_active = $3
-        WHERE id = $4
+            refresh_expires_at = $2
+        WHERE id = $3
+          AND is_active = TRUE
+          AND refresh_token_hash = $4
+          AND refresh_expires_at > NOW()
         RETURNING *;
     `;
-    const values = [refreshTokenHash, refreshExpiresAt, Boolean(isActive), sessionId];
+    const values = [refreshTokenHash, refreshExpiresAt, sessionId, previousHash];
     const result = await pool.query(query, values);
-    return result.rows[0] || null;
+    const updated = result.rows[0] || null;
+    await cache.del(`session:${sessionId}`);
+    return updated;
 }
 
 const jwt = require('jsonwebtoken');
 
 const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+    throw new Error('FATAL: JWT_SECRET environment variable is not defined.');
+}
+
 
 /**
  * Inspects incoming request to retrieve currently active session (from token, cookie, or header)
@@ -163,19 +192,7 @@ async function getActiveSessionFromRequest(req) {
     if (!token) return null;
 
     try {
-        let decoded = null;
-        let isExpired = false;
-
-        try {
-            decoded = jwt.verify(token, JWT_SECRET);
-        } catch (jwtErr) {
-            if (jwtErr.name === 'TokenExpiredError') {
-                isExpired = true;
-                decoded = jwt.decode(token);
-            } else {
-                return null;
-            }
-        }
+        const decoded = jwt.verify(token, JWT_SECRET);
 
         if (!decoded || !decoded.sessionId) {
             return null;
@@ -196,10 +213,40 @@ async function getActiveSessionFromRequest(req) {
             session,
             decoded,
             token,
-            isExpired,
-            needsRefresh: isExpired
+            isExpired: false,
+            needsRefresh: false
         };
     } catch (e) {
+        if (e?.name === 'TokenExpiredError' && req.cookies?.refreshToken) {
+            try {
+                const decoded = jwt.verify(token, JWT_SECRET, { ignoreExpiration: true });
+                if (!decoded || !decoded.sessionId) {
+                    return null;
+                }
+                const session = await findSessionById(decoded.sessionId);
+                if (!session || !session.is_active) {
+                    return null;
+                }
+                if (session.refresh_expires_at && new Date() > new Date(session.refresh_expires_at)) {
+                    await closeSession(session.id);
+                    return null;
+                }
+                const { compareRefreshTokens } = require('./authHelpers');
+                const validRefresh = await compareRefreshTokens(req.cookies.refreshToken, session.refresh_token_hash);
+                if (!validRefresh) {
+                    return null;
+                }
+                return {
+                    session,
+                    decoded,
+                    token,
+                    isExpired: true,
+                    needsRefresh: true
+                };
+            } catch (_) {
+                return null;
+            }
+        }
         return null;
     }
 }

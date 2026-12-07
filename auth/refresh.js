@@ -33,6 +33,13 @@ router.post('/refresh', authLimiter, async (req, res) => {
             });
         }
 
+        if (req.baseUrl === '/api/auth' && session.actor_type !== 'STUDENT') {
+            return res.status(403).json({ success: false, message: 'Invalid portal for session type' });
+        }
+        if (req.baseUrl === '/api/authority' && session.actor_type === 'STUDENT') {
+            return res.status(403).json({ success: false, message: 'Invalid portal for session type' });
+        }
+
         if (session.refresh_expires_at && new Date() > new Date(session.refresh_expires_at)) {
             return res.status(401).json({
                 success: false,
@@ -60,17 +67,19 @@ router.post('/refresh', authLimiter, async (req, res) => {
 
         if (session.actor_type === 'STUDENT') {
             const stu = await pool.query('SELECT email, hostel FROM students WHERE id = $1', [session.actor_id]);
-            if (stu.rows.length > 0) {
-                userPayload.email = stu.rows[0].email;
-                userPayload.hostel = stu.rows[0].hostel;
-            }
+            if (stu.rows.length === 0) return res.status(401).json({ success: false, message: 'Account no longer exists' });
+            userPayload.email = stu.rows[0].email;
+            userPayload.hostel = stu.rows[0].hostel;
         } else {
-            const auth = await pool.query('SELECT email, hostel FROM authority WHERE id = $1', [session.actor_id]);
-            if (auth.rows.length > 0) {
-                userPayload.email = auth.rows[0].email;
-                userPayload.hostel = auth.rows[0].hostel;
-                userPayload.status = session.role;
+            const auth = await pool.query('SELECT email, hostel, status, approved_by FROM authority WHERE id = $1', [session.actor_id]);
+            const actor = auth.rows[0];
+            if (!actor || (actor.status !== 'chief-warden' && !actor.approved_by)) {
+                return res.status(401).json({ success: false, message: 'Authority access revoked' });
             }
+            userPayload.email = actor.email;
+            userPayload.hostel = actor.hostel;
+            userPayload.status = actor.status;
+            userPayload.role = actor.status;
         }
 
         // Rotate refresh token
@@ -78,17 +87,20 @@ router.post('/refresh', authLimiter, async (req, res) => {
         const newRefreshTokenHash = await hashRefreshToken(newRefreshToken);
         const newRefreshExpiresAt = new Date(Date.now() + getRefreshTokenExpiry(session.role));
 
-        await updateSessionRefresh(session.id, {
+        const rotated = await updateSessionRefresh(session.id, {
             refreshTokenHash: newRefreshTokenHash,
             refreshExpiresAt: newRefreshExpiresAt,
-            isActive: true,
+            previousHash: session.refresh_token_hash,
         });
+        if (!rotated) {
+            return res.status(401).json({ success: false, message: 'Refresh token was already used or session was revoked' });
+        }
 
         // Generate new Access Token
         const newAccessToken = generateAccessToken(userPayload);
 
         // Set pure HttpOnly cookies (SameSite=none for cross-domain Render deployments)
-        const cookieOpts = getCookieOptions(req);
+        const cookieOpts = getCookieOptions(req, getRefreshTokenExpiry(session.role));
         res.cookie('token', newAccessToken, cookieOpts);
         res.cookie('accessToken', newAccessToken, cookieOpts);
         res.cookie('refreshToken', newRefreshToken, cookieOpts);

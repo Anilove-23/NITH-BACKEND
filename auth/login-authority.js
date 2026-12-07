@@ -20,7 +20,8 @@ router.post("/login", authLimiter, async (req, res) => {
             return res.status(400).json({ success: false, message: "Email and password are required" });
         }
 
-        const authCheck = await pool.query("SELECT * FROM authority WHERE email = $1", [email]);
+        const normalizedEmail = String(email || "").trim().toLowerCase();
+        const authCheck = await pool.query("SELECT * FROM authority WHERE email = $1", [normalizedEmail]);
         if (authCheck.rows.length === 0) {
             return res.status(401).json({ success: false, message: "Invalid email or password" });
         }
@@ -35,7 +36,8 @@ router.post("/login", authLimiter, async (req, res) => {
         }
 
         // Check if approved (chief-wardens are always approved)
-        const normalizedRole = user.status.toLowerCase().replace(/[\s_]+/g, "-");
+        let normalizedRole = user.status.toLowerCase().replace(/[\s_]+/g, "-");
+        if (normalizedRole === "attendent") normalizedRole = "attendant";
         
         if (normalizedRole !== 'chief-warden' && !user.approved_by) {
             return res.status(403).json({ success: false, message: "Account not approved by admin yet." });
@@ -138,7 +140,7 @@ router.get("/me", async (req, res) => {
         }
 
         const authResult = await pool.query(
-            "SELECT id, name, email, phone, hostel, status, approved_by FROM authority WHERE id = $1",
+            "SELECT id, name, email, phone, hostel, hostel_id, status, approved_by FROM authority WHERE id = $1",
             [active.session.actor_id]
         );
 
@@ -147,9 +149,10 @@ router.get("/me", async (req, res) => {
         }
 
         const user = authResult.rows[0];
-        const normalizedRole = user.status.toLowerCase().replace(/[\s_]+/g, "-");
-        user.status = normalizedRole === "attendent" ? "attendant" : normalizedRole;
-        user.role = user.status;
+        let normalizedRole = user.status.toLowerCase().replace(/[\s_]+/g, "-");
+        if (normalizedRole === "attendent") normalizedRole = "attendant";
+        user.status = normalizedRole;
+        user.role = normalizedRole;
 
         // If access token was expired, silently reissue fresh access token
         if (active.needsRefresh) {

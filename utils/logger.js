@@ -22,13 +22,17 @@ const MAX_LOG_SIZE_BYTES = 10 * 1024 * 1024;
 /**
  * Check file size and rotate if necessary (app.log -> app.log.1)
  */
-function checkAndRotate(filePath) {
+async function checkAndRotate(filePath) {
     try {
-        if (fs.existsSync(filePath)) {
-            const stats = fs.statSync(filePath);
-            if (stats.size >= MAX_LOG_SIZE_BYTES) {
-                const rotatedPath = `${filePath}.${Date.now()}.bak`;
-                fs.renameSync(filePath, rotatedPath);
+        const stats = await fs.promises.stat(filePath);
+        if (stats.size >= MAX_LOG_SIZE_BYTES) {
+            const rotatedPath = `${filePath}.${Date.now()}.bak`;
+            await fs.promises.rename(filePath, rotatedPath);
+            const prefix = `${path.basename(filePath)}.`;
+            const backups = (await fs.promises.readdir(LOGS_DIR))
+                .filter(name => name.startsWith(prefix) && name.endsWith('.bak')).sort();
+            for (const old of backups.slice(0, -5)) {
+                await fs.promises.unlink(path.join(LOGS_DIR, old));
             }
         }
     } catch (e) {
@@ -39,14 +43,14 @@ function checkAndRotate(filePath) {
 /**
  * Append formatted log entry to file
  */
+const writeQueues = new Map();
 function appendToFile(filePath, content) {
-    try {
-        checkAndRotate(filePath);
-        fs.appendFileSync(filePath, content + "\n", "utf8");
-    } catch (err) {
-        // Fallback to console if file system write fails
-        console.error(`[LOGGER FILE WRITE ERROR]: ${err.message}`);
-    }
+    const previous = writeQueues.get(filePath) || Promise.resolve();
+    const pending = previous.then(async () => {
+        await checkAndRotate(filePath);
+        await fs.promises.appendFile(filePath, content + "\n", "utf8");
+    }).catch(err => console.error(`[LOGGER FILE WRITE ERROR]: ${err.message}`));
+    writeQueues.set(filePath, pending);
 }
 
 /**
@@ -119,8 +123,6 @@ const logger = {
         const payload = {
             errorMessage: error?.message || error,
             errorCode: error?.code,
-            query: queryInfo?.text || queryInfo,
-            params: queryInfo?.values,
             stack: error?.stack,
             ...(context || {})
         };

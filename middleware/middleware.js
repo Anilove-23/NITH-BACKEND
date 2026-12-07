@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 require("dotenv").config();
 const { findSessionById } = require("../utils/sessionService");
+const pool = require("../db/db");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -28,15 +29,28 @@ module.exports = async function auth(req, res, next) {
     try {
         const decoded = jwt.verify(token, JWT_SECRET);
 
-        // If the JWT contains a sessionId, enforce database session validity
-        if (decoded.sessionId) {
+        if (!decoded.sessionId) {
+            return res.status(401).json({ success: false, message: "Session required" });
+        }
+        {
             const session = await findSessionById(decoded.sessionId);
-            if (!session || !session.is_active) {
+            if (!session || !session.is_active || String(session.actor_id) !== String(decoded.id)) {
                 return res.status(401).json({
                     statusCode: 401,
                     success: false,
                     message: "Your session has expired or been revoked. Please log in again."
                 });
+            }
+            if (session.actor_type === 'AUTHORITY' || session.actor_type === 'GUARD') {
+                const current = await pool.query('SELECT status, approved_by, hostel, hostel_id FROM authority WHERE id = $1', [decoded.id]);
+                const actor = current.rows[0];
+                if (!actor || (actor.status !== 'chief-warden' && !actor.approved_by)) {
+                    return res.status(401).json({ success: false, message: 'Authority access revoked' });
+                }
+                decoded.role = actor.status;
+                decoded.status = actor.status;
+                decoded.hostel = actor.hostel;
+                decoded.hostel_id = actor.hostel_id;
             }
             req.session = session;
         }

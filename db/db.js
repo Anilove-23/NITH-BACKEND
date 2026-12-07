@@ -2,7 +2,7 @@ const { Pool } = require("pg");
 require("dotenv").config();
 const logger = require("../utils/logger");
 
-const connectionString = process.env.DATABASE_URL || "";
+const connectionString = process.env.DATABASE_URL || process.env.NEXT_PUBLIC_DATABASE || "";
 
 // Detect if cloud database requiring SSL
 const isCloudDb = connectionString.includes("neon.tech") || 
@@ -10,12 +10,24 @@ const isCloudDb = connectionString.includes("neon.tech") ||
                   process.env.NODE_ENV === "production" || 
                   process.env.DB_SSL === "true";
 
+const cluster = require("cluster");
+const defaultPoolMax = cluster.isWorker ? 5 : 50;
+const defaultPoolMin = cluster.isWorker ? 1 : 5;
+
+const poolMax = parseInt(process.env.DB_POOL_MAX || String(defaultPoolMax), 10);
+const poolMin = parseInt(process.env.DB_POOL_MIN || String(defaultPoolMin), 10);
+const idleTimeoutMillis = parseInt(process.env.DB_IDLE_TIMEOUT || "30000", 10);
+const connectionTimeoutMillis = parseInt(process.env.DB_CONNECTION_TIMEOUT || "10000", 10);
+
 const pool = new Pool({
   connectionString,
-  ssl: isCloudDb ? { rejectUnauthorized: false } : false,
-  max: 20,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
+  ssl: isCloudDb ? { rejectUnauthorized: true } : false,
+  max: poolMax,
+  min: poolMin,
+  idleTimeoutMillis,
+  connectionTimeoutMillis,
+  options: '-c timezone=UTC',
+  statement_timeout: parseInt(process.env.DB_STATEMENT_TIMEOUT || "15000", 10), // Prevents runaway blocking queries
 });
 
 pool.on("connect", () => {
@@ -33,7 +45,7 @@ pool.query = async function (text, params, callback) {
   try {
     return await originalQuery(text, params, callback);
   } catch (err) {
-    logger.dbError(err, { text, values: params }, { context: "Database query execution failure" });
+    logger.dbError(err, null, { context: "Database query execution failure", code: err.code });
     throw err;
   }
 };

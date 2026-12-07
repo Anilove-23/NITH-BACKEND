@@ -3,7 +3,8 @@ const router = express.Router();
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const pool = require("../db/db");
-const { generateOtp, sendOtpEmail } = require("./otp");
+const { generateOtp } = require("./otp");
+const { queueOtp, dispatchOne } = require('../queues/durableOtp');
 const { authLimiter, otpVerifyLimiter } = require("../middleware/rateLimiter");
 const {
     getClientIp,
@@ -54,18 +55,36 @@ router.post("/login", authLimiter, async (req, res) => {
             return res.status(401).json({ success: false, message: "Invalid email or password" });
         }
 
-        // Generate and send OTP
+        // Persist the OTP and delivery job together before attempting delivery.
         const otp = generateOtp();
-        await sendOtpEmail(normalizedEmail, otp);
 
         const expiresAt = new Date(Date.now() + 5 * 60000);
         const otpId = crypto.randomUUID();
         const hashedOtp = crypto.createHash("sha256").update(String(otp).trim()).digest("hex");
         
-        await pool.query(
-            "INSERT INTO otp_verification (id, person_id, otp, expires_at) VALUES ($1, $2, $3, $4)",
-            [otpId, normalizedEmail, hashedOtp, expiresAt]
-        );
+        const client = await pool.connect();
+        let jobId;
+        try {
+            await client.query('BEGIN');
+            await client.query(
+                "DELETE FROM otp_verification WHERE person_id = $1 AND is_verified = false",
+                [normalizedEmail]
+            );
+            await client.query(
+                "INSERT INTO otp_verification (id, person_id, otp, expires_at) VALUES ($1, $2, $3, $4)",
+                [otpId, normalizedEmail, hashedOtp, expiresAt]
+            );
+            jobId = await queueOtp(client, normalizedEmail, otp, expiresAt);
+            await client.query('COMMIT');
+        } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        } finally {
+            client.release();
+        }
+        if (!await dispatchOne(jobId)) {
+            return res.status(503).json({ success: false, message: 'OTP delivery is delayed. Please try again shortly.' });
+        }
 
         return res.status(200).json({ success: true, message: "OTP generated" });
     } catch (err) {
@@ -81,29 +100,34 @@ router.post("/verify-login-otp", otpVerifyLimiter, async (req, res) => {
 
         // ===================== TESTING MODE =====================
         // When otp is the master test code, skip real verification.
-        // TODO: Remove this bypass before going to production.
-        const TESTING_OTP = "123456";
-        const isBypassOtp = String(otp).trim() === TESTING_OTP;
+        // In production, bypass is strictly disabled.
+        const isBypassOtp = process.env.NODE_ENV !== "production" &&
+                            process.env.TESTING_MODE === "true" &&
+                            String(otp).trim() === "123456";
 
         let otpRecord = null;
 
         if (!isBypassOtp) {
-            // -- REAL OTP VERIFICATION (commented out for testing) --
-            const hashedOtp = crypto.createHash("sha256").update(String(otp).trim()).digest("hex");
+            // -- REAL OTP VERIFICATION (atomic consume prevents concurrent replay) --
+            const hashedOtp = crypto.createHash("sha256").update(String(otp || "").trim()).digest("hex");
 
-            const otpCheck = await pool.query(
-                "SELECT id, expires_at FROM otp_verification WHERE person_id = $1 AND otp = $2 ORDER BY created_at DESC LIMIT 1",
+            const otpConsumed = await pool.query(
+                `DELETE FROM otp_verification
+                 WHERE id = (
+                     SELECT id FROM otp_verification
+                     WHERE person_id = $1 AND otp = $2 AND is_verified = false AND expires_at > NOW()
+                     ORDER BY created_at DESC
+                     LIMIT 1
+                 )
+                 RETURNING id, expires_at`,
                 [normalizedEmail, hashedOtp]
             );
 
-            if (otpCheck.rows.length === 0) {
-                return res.status(400).json({ success: false, message: "Invalid OTP" });
+            if (otpConsumed.rows.length === 0) {
+                return res.status(400).json({ success: false, message: "Invalid or expired OTP" });
             }
 
-            otpRecord = otpCheck.rows[0];
-            if (new Date() > new Date(otpRecord.expires_at)) {
-                return res.status(400).json({ success: false, message: "OTP has expired" });
-            }
+            otpRecord = otpConsumed.rows[0];
         } else {
             console.log(`[TESTING MODE] Bypass OTP used for: ${normalizedEmail}`);
         }

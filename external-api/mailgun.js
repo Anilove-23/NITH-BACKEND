@@ -6,10 +6,10 @@ require('dotenv').config();
 const mailgun = new Mailgun(formData);
 const mg = mailgun.client({
   username: 'api',
-  key: process.env.NEXT_PUBLIC_MAILGUN,
-  url: process.env.NEXT_PUBLIC_URL || 'https://api.mailgun.net'
+  key: process.env.MAILGUN_API_KEY || process.env.NEXT_PUBLIC_MAILGUN,
+  url: process.env.MAILGUN_URL || process.env.NEXT_PUBLIC_URL || 'https://api.mailgun.net'
 });
 
-const DOMAIN = process.env.NEXT_PUBLIC_SANDBOX;
+const DOMAIN = process.env.MAILGUN_DOMAIN || process.env.NEXT_PUBLIC_SANDBOX;
 
 module.exports = { mg, DOMAIN };

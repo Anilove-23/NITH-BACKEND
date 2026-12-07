@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS authority(
     created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+ALTER TABLE students ADD COLUMN IF NOT EXISTS residency_type VARCHAR(20) NOT NULL DEFAULT 'HOSTELLER'
+    CHECK (residency_type IN ('HOSTELLER', 'DAY_SCHOLAR'));
+
 CREATE TABLE IF NOT EXISTS guard_devices(
     id               TEXT PRIMARY KEY,
     device_name      VARCHAR(255) DEFAULT 'Main Gate Terminal',
@@ -112,8 +115,8 @@ CREATE TABLE IF NOT EXISTS outpass (
     outpass_type       VARCHAR(50) NOT NULL CHECK (outpass_type IN ('Home', 'Local', 'Outstation')),
     place_of_visit     VARCHAR(255),
     purpose            TEXT,
-    departure_datetime TIMESTAMP,
-    arrival_datetime   TIMESTAMP,
+    departure_datetime TIMESTAMPTZ,
+    arrival_datetime   TIMESTAMPTZ,
     parent_contact     VARCHAR(20) NOT NULL,
     is_active          BOOLEAN DEFAULT TRUE,
     outp_status        VARCHAR(50) DEFAULT 'Pending' CHECK (outp_status IN ('Pending', 'Approved', 'Rejected', 'Cancelled')),
@@ -165,6 +168,7 @@ CREATE TABLE IF NOT EXISTS day_scholar (
     roll_no     VARCHAR(100) NOT NULL,
     degree_type VARCHAR(100),
     phone       VARCHAR(20),
+    student_id  TEXT UNIQUE REFERENCES students(id) ON DELETE RESTRICT,
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT day_scholar_student_fk
         FOREIGN KEY (name, roll_no, degree_type)
@@ -178,7 +182,6 @@ CREATE TABLE IF NOT EXISTS day_scholar_log (
     direction      VARCHAR(10) CHECK (direction IN ('ENTRY', 'EXIT')),
     timestamp      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
-
 CREATE TABLE IF NOT EXISTS user_session (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     actor_id TEXT NOT NULL,
@@ -204,8 +207,8 @@ CREATE TABLE IF NOT EXISTS visit_log (
     id SERIAL PRIMARY KEY,
     outpass_id TEXT NOT NULL REFERENCES outpass(id) ON DELETE CASCADE,
     student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-    actual_departure TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    actual_arrival TIMESTAMP,
+    actual_departure TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    actual_arrival TIMESTAMPTZ,
     remarks TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -246,4 +249,15 @@ CREATE TABLE IF NOT EXISTS hostel_guard_action_log (
 CREATE INDEX IF NOT EXISTS idx_outpass_hostel_std_status ON outpass(hostel_std_status);
 CREATE INDEX IF NOT EXISTS idx_hostel_visit_log_outpass ON hostel_visit_log(outpass_id);
 CREATE INDEX IF NOT EXISTS idx_hostel_guard_action_outpass ON hostel_guard_action_log(outpass_id);
+
+-- =====================================================
+-- HIGH-CONCURRENCY SCALE INDEXES (10,000+ USERS SUPPORT)
+-- =====================================================
+CREATE INDEX IF NOT EXISTS idx_outpass_status_active ON outpass (outp_status, is_active, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_outpass_sync_timestamps ON outpass (updated_at ASC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_outpass_student_active_check ON outpass (student_id, is_active, outp_status);
+CREATE INDEX IF NOT EXISTS idx_students_hostel ON students (hostel);
+CREATE INDEX IF NOT EXISTS idx_visit_log_arrival_null ON visit_log (outpass_id) WHERE actual_arrival IS NULL;
+CREATE INDEX IF NOT EXISTS idx_guard_devices_status ON guard_devices (status, id);
+
 

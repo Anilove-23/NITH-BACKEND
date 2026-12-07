@@ -7,6 +7,7 @@ const ApiError = require("../utils/apiError");
 const ApiResponse = require("../utils/apiResponse");
 
 const { authLimiter } = require("../middleware/rateLimiter");
+const { getClientIp, hashDeviceToken, verifyDeviceToken } = require("../utils/authHelpers");
 
 /**
  * ACTIVATE GUARD DEVICE
@@ -19,19 +20,19 @@ router.post(
     authLimiter,
     asyncHandler(async (req, res) => {
         const { phone, activation_code, fingerprint_hash, device_info } = req.body;
-        const clientIp = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "127.0.0.1";
+        const clientIp = getClientIp(req) || "127.0.0.1";
 
         if (!phone || !activation_code) {
             throw new ApiError(400, "Phone number and Activation Code are required");
         }
 
-        if (!fingerprint_hash) {
+        if (!fingerprint_hash || typeof fingerprint_hash !== "string" || fingerprint_hash.length > 256) {
             throw new ApiError(400, "Device fingerprint could not be computed. Please enable JavaScript and WebGL.");
         }
 
         // Clean up input
-        const cleanPhone = phone.trim();
-        const cleanCode = activation_code.trim().toUpperCase();
+        const cleanPhone = String(phone).trim();
+        const cleanCode = String(activation_code).trim().toUpperCase();
 
         const result = await pool.query(
             "SELECT * FROM guard_devices WHERE phone = $1",
@@ -63,7 +64,7 @@ router.post(
             const logId = crypto.randomUUID();
             await pool.query(
                 "INSERT INTO guard_device_logs (id, device_id, event_type, ip_address, details) VALUES ($1, $2, 'INVALID_ACTIVATION_CODE', $3, $4)",
-                [logId, device.id, clientIp, `Provided code: ${cleanCode}`]
+                [logId, device.id, clientIp, 'Invalid activation code supplied']
             );
             throw new ApiError(401, "Invalid Activation Code. Please check the code provided by Chief Warden.");
         }
@@ -78,22 +79,27 @@ router.post(
             throw new ApiError(409, "This terminal is already bound to another physical device. Ask Chief Warden to reset the device binding.");
         }
 
-        // Generate a new secure device token
+        // Generate a new secure device token (store SHA-256 hash at rest; return raw token once)
         const deviceToken = "gdt_" + crypto.randomBytes(32).toString("hex");
+        const storedDeviceToken = hashDeviceToken(deviceToken);
 
         // Bind device hardware fingerprint and set status to ACTIVE
-        await pool.query(
+        const activated = await pool.query(
             `UPDATE guard_devices 
              SET fingerprint_hash = $1,
                  device_info = $2,
                  device_token = $3,
                  status = 'ACTIVE',
+                 activation_code = NULL,
                  last_active_at = CURRENT_TIMESTAMP,
                  last_ip = $4,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE id = $5`,
-            [fingerprint_hash, JSON.stringify(device_info || {}), deviceToken, clientIp, device.id]
+             WHERE id = $5 AND status = 'PENDING_ACTIVATION'
+               AND activation_code = $6 AND approved_at > NOW() - INTERVAL '1 day'
+             RETURNING id`,
+            [fingerprint_hash, JSON.stringify(device_info || {}), storedDeviceToken, clientIp, device.id, cleanCode]
         );
+        if (activated.rowCount !== 1) throw new ApiError(409, "Activation code was used or expired. Ask the Chief Warden to reset the terminal.");
 
         // Log activation success
         const logId = crypto.randomUUID();
@@ -143,9 +149,10 @@ router.post(
  */
 router.post(
     "/verify",
+    authLimiter,
     asyncHandler(async (req, res) => {
         const { device_id, fingerprint_hash, device_token } = req.body;
-        const clientIp = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "127.0.0.1";
+        const clientIp = getClientIp(req) || "127.0.0.1";
 
         if (!device_id) {
             throw new ApiError(400, "Device ID is required");
@@ -176,33 +183,18 @@ router.post(
             );
         }
 
-        let tokenMatches = false;
-        if (device.device_token && device_token) {
-            const bufA = Buffer.from(String(device.device_token));
-            const bufB = Buffer.from(String(device_token));
-            if (bufA.length === bufB.length) {
-                tokenMatches = crypto.timingSafeEqual(bufA, bufB);
-            }
-        }
+        const tokenMatches = verifyDeviceToken(device_token, device.device_token);
 
-        if (device.device_token && !tokenMatches) {
+        if (!tokenMatches) {
             return res.status(200).json(
                 new ApiResponse(200, { isValid: false, reason: "TOKEN_MISMATCH", message: "Invalid session token. Please re-activate." })
             );
         }
 
-        if (device.fingerprint_hash && fingerprint_hash && device.fingerprint_hash !== fingerprint_hash) {
-            const logId = crypto.randomUUID();
-            pool.query(
-                "INSERT INTO guard_device_logs (id, device_id, event_type, ip_address, details) VALUES ($1, $2, 'FINGERPRINT_AUTO_SYNC', $3, $4)",
-                [logId, device.id, clientIp, `Auto-synced fingerprint: ${fingerprint_hash.substring(0, 12)}...`]
-            ).catch(() => {});
-
-            // Auto-update to latest hardware state
-            pool.query(
-                "UPDATE guard_devices SET fingerprint_hash = $1 WHERE id = $2",
-                [fingerprint_hash, device.id]
-            ).catch(() => {});
+        if (!device.fingerprint_hash || !fingerprint_hash || device.fingerprint_hash !== fingerprint_hash) {
+            return res.status(200).json(
+                new ApiResponse(200, { isValid: false, reason: "FINGERPRINT_MISMATCH", message: "Device fingerprint does not match. Ask the Chief Warden to reset this terminal." })
+            );
         }
 
         // Update active status

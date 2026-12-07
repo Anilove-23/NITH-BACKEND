@@ -15,36 +15,26 @@ router.post('/logout', async (req, res) => {
             token = req.headers.token;
         }
 
-        let sessionId = req.body?.sessionId || req.headers['x-session-id'] || null;
-        let actorId = null;
-        let actorType = null;
-
-        if (token) {
-            try {
-                const decoded = jwt.verify(token, JWT_SECRET);
-                if (decoded.sessionId && !sessionId) {
-                    sessionId = decoded.sessionId;
-                }
-                actorId = decoded.id;
-                actorType = decoded.role;
-            } catch (ignore) {
-                // If token is expired, decode payload anyway to extract sessionId
-                const decoded = jwt.decode(token);
-                if (decoded) {
-                    if (decoded.sessionId && !sessionId) {
-                        sessionId = decoded.sessionId;
-                    }
-                    actorId = decoded.id;
-                    actorType = decoded.role;
-                }
-            }
+        if (!token) {
+            return res.status(401).json({ success: false, message: 'Authentication required' });
         }
-
-        // Option to logout of all devices (requires authenticated token)
-        if (req.body?.allDevices && actorId) {
-            await deactivateUserSessions(actorId, actorType);
-        } else if (sessionId) {
-            await closeSession(sessionId);
+        let decoded;
+        try {
+            decoded = jwt.verify(token, JWT_SECRET, { ignoreExpiration: true });
+        } catch (_) {
+            return res.status(401).json({ success: false, message: 'Invalid token' });
+        }
+        if (!decoded.id || !decoded.sessionId) {
+            return res.status(401).json({ success: false, message: 'Invalid session' });
+        }
+        const session = await findSessionById(decoded.sessionId);
+        if (!session || !session.is_active || String(session.actor_id) !== String(decoded.id)) {
+            return res.status(401).json({ success: false, message: 'Invalid session' });
+        }
+        if (req.body?.allDevices) {
+            await deactivateUserSessions(session.actor_id, session.actor_type);
+        } else {
+            await closeSession(session.id);
         }
 
         // Clear cookies with matching options

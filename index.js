@@ -18,6 +18,11 @@ const guard = require("./guard/guard.js");
 const hostelGuard = require("./guard/hostelGuard.js");
 const pool = require("./db/db");
 const logger = require("./utils/logger");
+const auth = require("./middleware/middleware");
+const authorizeRoles = require("./middleware/authorizeRoles");
+const { authIpLimiter } = require('./middleware/rateLimiter');
+const { startCleanupScheduler } = require('./utils/cleanupScheduler');
+const { startOtpDispatcher } = require('./queues/durableOtp');
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -41,25 +46,17 @@ const ALLOWED_ORIGINS = [
     ...(process.env.GUARD_URL ? process.env.GUARD_URL.split(",").map(s => s.trim()) : []),
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [])
 ];
+const trustedOrigins = new Set(ALLOWED_ORIGINS.filter(Boolean));
+const isTrustedOrigin = origin => trustedOrigins.has(origin);
 
 app.use(cors({
     origin: function (origin, callback) {
         if (!origin) return callback(null, true);
-        
-        // Match specific allowed origins
-        if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
-        
-        // Match any onrender.com deployment (e.g. preview apps, renamed instances)
-        if (/^https:\/\/[a-zA-Z0-9-]+\.onrender\.com$/.test(origin)) {
-            return callback(null, true);
-        }
-        
-        // Match local development ports and LAN addresses
-        if (/^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin)) {
-            return callback(null, true);
-        }
 
-        return callback(null, true); // Permissive in deployment to ensure all services connect
+        // Match specific allowed origins
+        if (isTrustedOrigin(origin)) return callback(null, true);
+
+        return callback(null, false);
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -70,7 +67,8 @@ app.use(cors({
         "role",
         "x-device-id",
         "x-device-token",
-        "x-device-fingerprint"
+        "x-device-fingerprint",
+        "x-session-id"
     ]
 }));
 app.use(helmet());
@@ -82,12 +80,6 @@ app.use(logger.requestMiddleware());
 // CSRF Origin validation for mutating requests (applies when relying on ambient cookies)
 app.use((req, res, next) => {
     if (["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-        return next();
-    }
-
-    // Explicit Authorization header with Bearer token is immune to CSRF
-    const authHeader = req.headers.authorization || "";
-    if (authHeader.startsWith("Bearer ")) {
         return next();
     }
 
@@ -104,10 +96,7 @@ app.use((req, res, next) => {
         }
     })();
 
-    const isAllowed = 
-        ALLOWED_ORIGINS.includes(originHostname) ||
-        /^https:\/\/[a-zA-Z0-9-]+\.onrender\.com$/.test(originHostname) ||
-        /^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(originHostname);
+    const isAllowed = isTrustedOrigin(originHostname);
 
     if (!isAllowed) {
         logger.security("Blocked unauthorized cross-origin request", {
@@ -126,6 +115,7 @@ app.use((req, res, next) => {
 });
 
 // Authentication routes
+app.use(['/api/auth', '/api/authority/login', '/api/authority/refresh', '/api/guard/device'], authIpLimiter);
 app.use("/api/auth", signup);
 app.use("/api/auth", login);
 app.use("/api/auth", refresh);
@@ -140,12 +130,12 @@ app.use("/api/management", management);
 // Chief warden routes
 app.use("/api/chief-warden", chiefWarden);
 
-// Student outpass routes
-app.use("/api/outpass", outpass);
-
 // Authority & monitor outpass routes
 app.use("/api/outpasses", dashboard);
 app.use("/api/outpass", dashboard); // Alias to support single-path frontends
+
+// Student outpass routes
+app.use("/api/outpass", outpass);
 
 // Student and warden student management routes
 app.use("/api/students", students);
@@ -184,9 +174,9 @@ app.get("/api/hostels/by-name/:name/rooms", async (req, res) => {
     }
 });
 
-// Mock endpoints to prevent frontend crashes
-app.get("/complaint/all", (req, res) => res.json({ data: [] }));
-app.get("/complaint/escalated", (req, res) => res.json({ data: [] }));
+// Mock endpoints to prevent frontend crashes (authenticated)
+app.get("/complaint/all", auth, authorizeRoles("warden", "chief-warden", "attendent"), (req, res) => res.json({ data: [] }));
+app.get("/complaint/escalated", auth, authorizeRoles("warden", "chief-warden"), (req, res) => res.json({ data: [] }));
 
 app.get("/", (req, res) => {
     res.json({ success: true, message: "Hostel Backend is running smoothly!" });
@@ -210,11 +200,15 @@ app.use((err, req, res, next) => {
         statusCode,
         success: false,
         message,
+        ...(err.reason ? { reason: err.reason } : {}),
         errors: err.errors || []
     });
 });
 
+startCleanupScheduler();
+
 if (require.main === module) {
+    startOtpDispatcher();
     app.listen(PORT, () => {
         logger.info(`Hostel Backend server listening successfully on port ${PORT}`);
     });

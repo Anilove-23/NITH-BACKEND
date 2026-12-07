@@ -6,6 +6,29 @@ const auth = require("../middleware/middleware");
 const asyncHandler = require("../utils/asyncHandler");
 const ApiError = require("../utils/apiError");
 const ApiResponse = require("../utils/apiResponse");
+const { outpassCreateLimiter } = require('../middleware/rateLimiter');
+
+// ─── IST Date Helper ─────────────────────────────────────────────────────────
+function getISTDateParts(d) {
+    if (!d || isNaN(d.getTime())) return { dateStr: "", minutes: 0 };
+    const formatter = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
+    });
+    const parts = formatter.formatToParts(d);
+    const map = {};
+    for (const p of parts) {
+        map[p.type] = p.value;
+    }
+    const dateStr = `${map.year}-${map.month}-${map.day}`;
+    const minutes = (parseInt(map.hour, 10) || 0) * 60 + (parseInt(map.minute, 10) || 0);
+    return { dateStr, minutes };
+}
 
 /*
 =================================================
@@ -16,6 +39,7 @@ POST /api/outpass/create or POST /api/outpasses/create
 router.post(
     "/create",
     auth,
+    outpassCreateLimiter,
     asyncHandler(async (req, res) => {
         const {
             outpass_type,
@@ -57,7 +81,8 @@ router.post(
                 FROM students s
                 LEFT JOIN hostel h
                     ON s.hostel_id = h.id OR LOWER(TRIM(s.hostel)) = LOWER(TRIM(h.name))
-                WHERE s.id = $1;
+                WHERE s.id = $1
+                FOR UPDATE OF s;
             `;
 
             const studentResult = await client.query(studentQuery, [studentId]);
@@ -121,6 +146,14 @@ router.post(
             // =================================================
             // CHECK EXISTING ACTIVE OUTPASS (Strict Segregation)
             // =================================================
+            await client.query(
+                `UPDATE outpass SET is_active = false, updated_at = CURRENT_TIMESTAMP
+                 WHERE student_id = $1 AND is_active = true
+                   AND outp_status IN ('Pending', 'Approved')
+                   AND std_status = 'In' AND hostel_std_status = 'In'
+                   AND arrival_datetime < NOW()`,
+                [studentId]
+            );
             const existingQuery = `
                 SELECT outpass_type
                 FROM outpass
@@ -162,7 +195,7 @@ router.post(
                  FROM students s WHERE s.id = $1;`,
                 [studentId]
             );
-            const studentYear = studentYearRes.rows[0]?.current_year ?? 2; // default to non-first-year
+            const studentYear = studentYearRes.rows[0]?.current_year ?? 1;
             const currentHostelStatus = studentYearRes.rows[0]?.current_hostel_status ?? "In";
             const isFirstYear = studentYear === 1;
 
@@ -170,34 +203,18 @@ router.post(
             // The new outpass starts with hostel_std_status = 'Out' + auto hostel_visit_log entry
             const autoExitHostel = !isFirstYear && currentHostelStatus === "Out";
 
-function getISTDateParts(d) {
-    if (!d || isNaN(d.getTime())) return { dateStr: "", minutes: 0 };
-    const formatter = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Kolkata",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false
-    });
-    const parts = formatter.formatToParts(d);
-    const map = {};
-    for (const p of parts) {
-        map[p.type] = p.value;
-    }
-    const dateStr = `${map.year}-${map.month}-${map.day}`;
-    const minutes = (parseInt(map.hour, 10) || 0) * 60 + (parseInt(map.minute, 10) || 0);
-    return { dateStr, minutes };
-}
 
             // =================================================
+
             // VALIDATE DATE / TIME (Timezone Aware - Asia/Kolkata)
             // =================================================
             let departure = null;
             let arrival = null;
 
             if (departure_datetime) {
+                if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(departure_datetime)) {
+                    throw new ApiError(400, "Departure time must include a timezone offset.");
+                }
                 departure = new Date(departure_datetime);
                 if (isNaN(departure.getTime())) {
                     throw new ApiError(400, "Invalid departure date.");
@@ -210,6 +227,9 @@ function getISTDateParts(d) {
             }
 
             if (arrival_datetime) {
+                if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(arrival_datetime)) {
+                    throw new ApiError(400, "Arrival time must include a timezone offset.");
+                }
                 arrival = new Date(arrival_datetime);
                 if (isNaN(arrival.getTime())) {
                     throw new ApiError(400, "Invalid arrival date.");
@@ -283,8 +303,8 @@ function getISTDateParts(d) {
                 normalizedType,
                 finalPlace,
                 finalPurpose,
-                departure_datetime || null,
-                arrival_datetime || null,
+                departure?.toISOString() ?? null,
+                arrival?.toISOString() ?? null,
                 parent_contact,
                 autoExitHostel ? "Out" : "In",   // hostel_std_status
                 is_emergency
@@ -491,8 +511,8 @@ const cancelOutpassHandler = asyncHandler(async (req, res) => {
             throw new ApiError(400, "Only Pending or Approved outpasses can be cancelled");
         }
 
-        if (outpass.std_status === "Out") {
-            throw new ApiError(400, "Cannot cancel outpass after exiting campus");
+        if (outpass.std_status === "Out" || outpass.hostel_std_status === "Out") {
+            throw new ApiError(400, "Cannot cancel outpass after exiting hostel or campus");
         }
 
         const updateQuery = `

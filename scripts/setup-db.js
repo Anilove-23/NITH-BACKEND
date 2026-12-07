@@ -11,6 +11,15 @@ async function runMigration() {
 
         console.log('Executing SQL script to create tables...');
         await pool.query(sqlQuery);
+
+        const extraSchemas = ['../db/email-outbox.sql', '../db/sync-feed.sql'];
+        for (const relPath of extraSchemas) {
+            const extraPath = path.resolve(__dirname, relPath);
+            if (fs.existsSync(extraPath)) {
+                console.log(`Executing ${path.basename(relPath)}...`);
+                await pool.query(fs.readFileSync(extraPath, 'utf8'));
+            }
+        }
         
         console.log('✅ Database tables created successfully!');
         process.exit(0); // Exit successfully

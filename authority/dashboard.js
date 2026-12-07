@@ -18,28 +18,22 @@ async function resolveHostel(clientOrPool, user) {
 
     if (role === "warden") {
         const res = await clientOrPool.query(
-            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status = 'warden' LIMIT 1`,
+            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status = 'warden' AND approved_by = true LIMIT 1`,
             [user.id]
         );
         if (res.rows.length > 0) {
             return { hostel: res.rows[0].hostel, hostelId: res.rows[0].hostel_id };
-        }
-        if (user.hostel) {
-            return { hostel: user.hostel, hostelId: user.hostel_id || null };
         }
         throw new ApiError(404, "Warden hostel mapping not found");
     }
 
     if (role === "attendant" || role === "attendent") {
         const res = await clientOrPool.query(
-            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status = 'attendent' LIMIT 1`,
+            `SELECT hostel, hostel_id FROM authority WHERE id = $1 AND status IN ('attendent', 'attendant') AND approved_by = true LIMIT 1`,
             [user.id]
         );
         if (res.rows.length > 0) {
             return { hostel: res.rows[0].hostel, hostelId: res.rows[0].hostel_id };
-        }
-        if (user.hostel) {
-            return { hostel: user.hostel, hostelId: user.hostel_id || null };
         }
         throw new ApiError(404, "Attendant hostel mapping not found");
     }
@@ -74,6 +68,43 @@ async function addRemarkTx(client, outpassId, user, remarkText) {
     return res.rows[0];
 }
 
+// Helper to insert remarks in bulk with a single multi-row INSERT
+async function addBulkRemarksTx(client, outpassIds, user, remarkText) {
+    if (!remarkText || !remarkText.trim() || !outpassIds || outpassIds.length === 0) return [];
+
+    let adminRole = "ATTENDANT";
+    const rawRole = (user.role || user.status || "").toUpperCase().replace(/[_-]/g, "");
+    if (rawRole.includes("CHIEF")) {
+        adminRole = "CHIEF_WARDEN";
+    } else if (rawRole.includes("WARDEN")) {
+        adminRole = "CHIEF_WARDEN";
+    } else if (rawRole.includes("GUARD")) {
+        adminRole = "GUARD";
+    } else if (rawRole.includes("SYSTEM")) {
+        adminRole = "SYSTEM";
+    }
+
+    const trimmed = remarkText.trim();
+    const values = [];
+    const valuePlaceholders = [];
+    let idx = 1;
+
+    for (const outpassId of outpassIds) {
+        const remarkId = crypto.randomUUID();
+        values.push(remarkId, outpassId, user.id, adminRole, trimmed);
+        valuePlaceholders.push(`($${idx}, $${idx + 1}, $${idx + 2}, $${idx + 3}, $${idx + 4}, NOW())`);
+        idx += 5;
+    }
+
+    const query = `
+        INSERT INTO outpass_remarks (id, outpass_id, admin_id, admin_role, remark, created_at)
+        VALUES ${valuePlaceholders.join(", ")}
+        RETURNING *;
+    `;
+    const res = await client.query(query, values);
+    return res.rows;
+}
+
 /*
 =================================================
 GET PENDING OUTPASSES
@@ -83,7 +114,7 @@ GET /api/outpasses/pending
 router.get(
     "/pending",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const page = Math.max(1, parseInt(req.query.page, 10) || 1);
         const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
@@ -170,10 +201,10 @@ GET /api/outpasses/monitor
 router.get(
     "/monitor",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { updated_since } = req.query;
-        const hostelInfo = await resolveHostel(pool, req.user).catch(() => null);
+        const hostelInfo = await resolveHostel(pool, req.user);
 
         let targetHostel = null;
         if (hostelInfo) {
@@ -213,7 +244,7 @@ router.get(
                 deltaQuery += ` AND s.hostel = $2`;
             }
 
-            deltaQuery += ` ORDER BY o.updated_at ASC`;
+            deltaQuery += ` ORDER BY o.updated_at ASC LIMIT 500`;
 
             const result = await pool.query(deltaQuery, params);
 
@@ -231,7 +262,7 @@ router.get(
         }
 
         const page = parseInt(req.query.page, 10) || 1;
-        const limit = parseInt(req.query.limit, 10) || 50;
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
         const offset = (page - 1) * limit;
 
         let query = `
@@ -285,9 +316,9 @@ GET /api/outpasses/late-returns
 router.get(
     "/late-returns",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
-        const hostelInfo = await resolveHostel(pool, req.user).catch(() => null);
+        const hostelInfo = await resolveHostel(pool, req.user);
 
         let targetHostel = null;
         if (hostelInfo) {
@@ -311,8 +342,8 @@ router.get(
             JOIN students s ON o.student_id = s.id
             LEFT JOIN room r ON s.physical_room_id = r.id
             LEFT JOIN visit_log vl ON vl.outpass_id = o.id
-            WHERE (o.std_status = 'Out' AND o.arrival_datetime < NOW())
-               OR (o.outpass_type = 'Local' AND vl.actual_arrival IS NOT NULL AND vl.actual_arrival::time > '20:00:00'::time)
+            WHERE ((o.std_status = 'Out' AND o.arrival_datetime < NOW())
+               OR (o.outpass_type = 'Local' AND vl.actual_arrival IS NOT NULL AND vl.actual_arrival > o.arrival_datetime))
         `;
         const params = [];
 
@@ -321,7 +352,7 @@ router.get(
             query += ` AND s.hostel = $1`;
         }
 
-        query += ` ORDER BY o.arrival_datetime ASC`;
+        query += ` ORDER BY o.arrival_datetime ASC LIMIT 500`;
 
         const result = await pool.query(query, params);
 
@@ -340,7 +371,7 @@ PATCH /api/outpasses/approve/:id
 router.patch(
     "/approve/:id",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const outpassId = req.params.id;
         const { remark } = req.body;
@@ -425,7 +456,7 @@ PATCH /api/outpasses/reject/:id
 router.patch(
     "/reject/:id",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const outpassId = req.params.id;
         const { remark } = req.body;
@@ -511,7 +542,7 @@ PATCH /api/outpasses/bulk-action
 router.patch(
     "/bulk-action",
     auth,
-    authorizeRoles("warden", "chief-warden", "attendent", "guard"),
+    authorizeRoles("warden", "chief-warden", "attendent"),
     asyncHandler(async (req, res) => {
         const { ids, outpass_ids, action, remark } = req.body;
         const targetIds = ids || outpass_ids;
@@ -592,10 +623,8 @@ router.patch(
                 );
             }
 
-            if (trimmedRemark) {
-                for (const vid of validIds) {
-                    await addRemarkTx(client, vid, req.user, trimmedRemark);
-                }
+            if (trimmedRemark && validIds.length > 0) {
+                await addBulkRemarksTx(client, validIds, req.user, trimmedRemark);
             }
 
             await client.query("COMMIT");
@@ -633,7 +662,7 @@ router.get(
         const outpassId = req.params.id;
         const userRole = (req.user?.role || req.user?.status || "").toLowerCase().replace(/[_-]/g, "");
 
-        // If requester is a student, verify they own the outpass
+        // If requester is a student, verify they own the outpass; if warden/attendant, verify hostel scope
         if (userRole === "student") {
             const outpassCheck = await pool.query(
                 "SELECT id, student_id FROM outpass WHERE id = $1 LIMIT 1",
@@ -642,6 +671,20 @@ router.get(
             if (outpassCheck.rows.length === 0 || outpassCheck.rows[0].student_id !== req.user.id) {
                 throw new ApiError(403, "Access denied: You can only view remarks for your own outpass");
             }
+        } else if (userRole === "warden" || userRole === "attendant" || userRole === "attendent") {
+            const hostelInfo = await resolveHostel(pool, req.user);
+            const scopeCheck = await pool.query(
+                "SELECT s.hostel FROM outpass o JOIN students s ON o.student_id = s.id WHERE o.id = $1 LIMIT 1",
+                [outpassId]
+            );
+            if (scopeCheck.rows.length === 0) {
+                throw new ApiError(404, "Outpass not found");
+            }
+            if (hostelInfo && hostelInfo.hostel && scopeCheck.rows[0].hostel !== hostelInfo.hostel) {
+                throw new ApiError(403, "Access denied: Outpass is outside your assigned hostel");
+            }
+        } else if (userRole !== "chiefwarden") {
+            throw new ApiError(403, "Access denied: Unauthorized role");
         }
 
         const result = await pool.query(

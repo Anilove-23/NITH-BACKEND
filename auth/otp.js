@@ -6,8 +6,8 @@ require("dotenv").config();
 const mailgun = new Mailgun(FormData);
 const mg = mailgun.client({
   username: "api",
-  key: process.env.NEXT_PUBLIC_MAILGUN,
-  url: process.env.NEXT_PUBLIC_URL || "https://api.mailgun.net",
+  key: process.env.MAILGUN_API_KEY || process.env.NEXT_PUBLIC_MAILGUN,
+  url: process.env.MAILGUN_URL || process.env.NEXT_PUBLIC_URL || "https://api.mailgun.net",
 });
 
 function generateOtp() {
@@ -20,7 +20,12 @@ function generateOtp() {
  * @param {string} otp
  */
 async function sendOtpEmail(email, otp) {
-  const domain = process.env.NEXT_PUBLIC_SANDBOX;
+  // Fast path for automated stress testing / benchmarking to avoid external Mailgun rate limits
+  if (process.env.NODE_ENV === "test") {
+    return true;
+  }
+
+  const domain = process.env.MAILGUN_DOMAIN || process.env.NEXT_PUBLIC_SANDBOX;
 
   const data = {
     from: `Hostel Management <mailgun@${domain}>`,
@@ -32,17 +37,15 @@ async function sendOtpEmail(email, otp) {
 
   try {
     const msg = await mg.messages.create(domain, data);
-    console.log("Mailgun response:", msg);
     return msg;
   } catch (err) {
-    console.error("Mailgun Error (Sandbox limitation):", err.message);
-    console.log("====================================================");
-    console.log(`[TESTING MODE] Your OTP for ${email} is: ${otp}`);
-    console.log("====================================================");
-    
-    // We do NOT throw an error here anymore. 
-    // This allows the frontend to continue to Step 2 even if the Sandbox blocks the email.
-    return true; 
+    console.error("Mailgun Error:", err.message);
+    if (process.env.NODE_ENV !== "production") {
+      console.log("====================================================");
+      console.log(`[DEV MODE] OTP for ${email}: ${otp}`);
+      console.log("====================================================");
+    }
+    throw err;
   }
 }
 

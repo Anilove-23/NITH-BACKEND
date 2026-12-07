@@ -6,14 +6,23 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
+    "start:cluster": "node cluster.js",
     "dev": "nodemon index.js",
     "build": "node -e \"process.exit(0)\"",
     "test:security": "node --test tests/security-check.js",
     "db:migrate": "node db/migrate-hostel-schema.js",
-    "test:hostel-changes": "node test-hostel-changes.js"
+    "db:migrate:scale": "node db/migrate-scale-indexes.js",
+    "db:migrate:sync-feed": "node db/migrate-sync-feed.js",
+    "db:migrate:day-scholar": "node db/migrate-day-scholar-eligibility.js",
+    "db:migrate:email-outbox": "node db/migrate-email-outbox.js",
+    "db:migrate:outpass-time": "node db/migrate-outpass-timestamps.js",
+    "test:stress": "node tests/stress-benchmark.js",
+    "test:hostel-changes": "node test-hostel-changes.js",
+    "test:e2e": "node tests/integration-e2e.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
+    "bullmq": "^6.3.12",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
@@ -21,6 +30,7 @@
     "express-rate-limit": "^8.6.2",
     "form-data": "^4.0.6",
     "helmet": "^8.3.0",
+    "ioredis": "^6.0.0",
     "jsonwebtoken": "^9.0.3",
     "mailgun.js": "^14.0.0",
     "pg": "^8.23.0"

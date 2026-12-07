@@ -38,6 +38,22 @@ function generateRefreshToken() {
     return crypto.randomBytes(32).toString('hex');
 }
 
+function hashDeviceToken(token) {
+    return 'sha256:' + crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+function verifyDeviceToken(suppliedToken, storedToken) {
+    if (!suppliedToken || !storedToken) return false;
+    const stored = String(storedToken);
+    const candidate = stored.startsWith('sha256:')
+        ? hashDeviceToken(suppliedToken)
+        : String(suppliedToken);
+    const bufA = Buffer.from(candidate);
+    const bufB = Buffer.from(stored);
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function generateAccessToken(payload) {
     return jwt.sign(payload, JWT_SECRET, { expiresIn: ACCESS_TOKEN_EXPIRY });
 }
@@ -64,6 +80,8 @@ module.exports = {
     hashRefreshToken,
     compareRefreshTokens,
     generateRefreshToken,
+    hashDeviceToken,
+    verifyDeviceToken,
     generateAccessToken,
     getCookieOptions,
 };

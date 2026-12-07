@@ -3,8 +3,8 @@ const router = express.Router();
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const pool = require("../db/db");
-const { findOrCreateHostel, findOrCreateRoom } = require("../db/hostel");
-const { generateOtp, sendOtpEmail } = require("./otp");
+const { generateOtp } = require("./otp");
+const { queueOtp, dispatchOne } = require('../queues/durableOtp');
 const { otpLimiter, otpVerifyLimiter, authLimiter } = require("../middleware/rateLimiter");
 const {
     getClientIp,
@@ -50,19 +50,33 @@ router.post("/send-otp", otpLimiter, async (req, res) => {
             return res.status(409).json({ success: false, message: "Account already exists. Please login." });
         }
 
-        // Generate and send OTP
+        // Persist the challenge before delivery so a received code is verifiable.
         const otp = generateOtp();
-        await sendOtpEmail(normalizedEmail, otp);
 
         // Store hashed OTP in database
         const expiresAt = new Date(Date.now() + 5 * 60000); // 5 mins from now
         const otpId = crypto.randomUUID();
         const hashedOtp = hashOtp(otp);
         
-        await pool.query(
-            "INSERT INTO otp_verification (id, person_id, otp, expires_at) VALUES ($1, $2, $3, $4)",
-            [otpId, normalizedEmail, hashedOtp, expiresAt]
-        );
+        const client = await pool.connect();
+        let jobId;
+        try {
+            await client.query('BEGIN');
+            await client.query(
+                "INSERT INTO otp_verification (id, person_id, otp, expires_at) VALUES ($1, $2, $3, $4)",
+                [otpId, normalizedEmail, hashedOtp, expiresAt]
+            );
+            jobId = await queueOtp(client, normalizedEmail, otp, expiresAt);
+            await client.query('COMMIT');
+        } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        } finally {
+            client.release();
+        }
+        if (!await dispatchOne(jobId)) {
+            return res.status(503).json({ success: false, message: 'OTP delivery is delayed. Please try again shortly.' });
+        }
 
         return res.status(200).json({ success: true, message: "OTP sent successfully" });
     } catch (err) {
@@ -78,17 +92,19 @@ router.post("/verify-signup-otp", otpVerifyLimiter, async (req, res) => {
         const normalizedEmail = String(email || "").trim().toLowerCase();
 
         // ===================== TESTING MODE =====================
-        // When otp is the master test code, skip real verification.
-        // TODO: Remove this bypass before going to production.
-        const TESTING_OTP = "123456";
-        const isBypassOtp = String(otp).trim() === TESTING_OTP;
+        // In production, bypass is strictly disabled.
+        const isBypassOtp = process.env.NODE_ENV !== "production" &&
+                            process.env.TESTING_MODE === "true" &&
+                            String(otp).trim() === "123456";
 
+        const registrationGrant = crypto.randomBytes(32).toString('hex');
+        const grantHash = hashOtp(registrationGrant);
         if (!isBypassOtp) {
-            // -- REAL OTP VERIFICATION (commented out for testing) --
+            // -- REAL OTP VERIFICATION --
             const hashedOtp = hashOtp(otp);
 
             const otpCheck = await pool.query(
-                "SELECT id, expires_at FROM otp_verification WHERE person_id = $1 AND otp = $2 ORDER BY created_at DESC LIMIT 1",
+                "SELECT id, expires_at FROM otp_verification WHERE person_id = $1 AND otp = $2 AND is_verified = false ORDER BY created_at DESC LIMIT 1",
                 [normalizedEmail, hashedOtp]
             );
 
@@ -101,17 +117,17 @@ router.post("/verify-signup-otp", otpVerifyLimiter, async (req, res) => {
                 return res.status(400).json({ success: false, message: "OTP has expired" });
             }
 
-            // Mark as verified
-            await pool.query(
-                "UPDATE otp_verification SET is_verified = true WHERE id = $1",
-                [otpRecord.id]
+            const consumed = await pool.query(
+                "UPDATE otp_verification SET is_verified = true, otp = $2, expires_at = NOW() + INTERVAL '15 minutes' WHERE id = $1 AND otp = $3 AND is_verified = false AND expires_at > NOW() RETURNING id",
+                [otpRecord.id, grantHash, hashedOtp]
             );
+            if (consumed.rowCount !== 1) return res.status(400).json({ success: false, message: "OTP has expired or was already used" });
         } else {
-            console.log(`[TESTING MODE] Bypass OTP used for signup: ${normalizedEmail}`);
+            await pool.query("INSERT INTO otp_verification (id, person_id, otp, expires_at, is_verified) VALUES ($1, $2, $3, NOW() + INTERVAL '15 minutes', true)", [crypto.randomUUID(), normalizedEmail, grantHash]);
         }
         // =========================================================
 
-        return res.status(200).json({ success: true, message: "OTP verified" });
+        return res.status(200).json({ success: true, message: "OTP verified", registrationGrant });
     } catch (err) {
         console.error("OTP verification error:", err);
         return res.status(500).json({ success: false, message: "Internal Server Error during OTP verification" });
@@ -121,11 +137,43 @@ router.post("/verify-signup-otp", otpVerifyLimiter, async (req, res) => {
 // 3. /signup
 router.post("/signup", authLimiter, async (req, res) => {
     try {
-        const { name, email, password, phone, hostel, room, department, rollno, degree_type, academic_year, forceLogout } = req.body;
+        const { name, email, password, phone, hostel, room, department, rollno, degree_type, academic_year, forceLogout, registrationGrant } = req.body;
         const normalizedEmail = String(email || "").trim().toLowerCase();
 
         if (!normalizedEmail || !COLLEGE_EMAIL_REGEX.test(normalizedEmail)) {
             return res.status(400).json({ success: false, message: "Invalid college email. Must be a valid @nith.ac.in address." });
+        }
+
+        if (!name || typeof name !== "string" || !name.trim()) {
+            return res.status(400).json({ success: false, message: "Full name is required" });
+        }
+
+        if (!password || typeof password !== "string" || password.length < 6) {
+            return res.status(400).json({ success: false, message: "Password must be at least 6 characters" });
+        }
+
+        if (!phone || typeof phone !== "string" || !phone.trim()) {
+            return res.status(400).json({ success: false, message: "Phone number is required" });
+        }
+
+        if (!hostel || typeof hostel !== "string" || !hostel.trim()) {
+            return res.status(400).json({ success: false, message: "Hostel is required" });
+        }
+
+        if (!room || typeof room !== "string" || !room.trim()) {
+            return res.status(400).json({ success: false, message: "Room number is required" });
+        }
+
+        if (!rollno || typeof rollno !== "string" || !rollno.trim()) {
+            return res.status(400).json({ success: false, message: "Roll number is required" });
+        }
+
+        if (!department || typeof department !== "string" || !department.trim()) {
+            return res.status(400).json({ success: false, message: "Department is required" });
+        }
+        const currentYear = Number(academic_year);
+        if (!Number.isInteger(currentYear) || currentYear < 1 || currentYear > 5) {
+            return res.status(400).json({ success: false, message: "Valid academic year is required" });
         }
 
         // Check for session conflicts
@@ -139,23 +187,9 @@ router.post("/signup", authLimiter, async (req, res) => {
             });
         }
 
-        // Verify that email was recently verified (within last 15 mins)
-        // ===================== TESTING MODE =====================
-        // TODO: Remove TESTING_MODE bypass before going to production.
-        const TESTING_MODE = process.env.TESTING_MODE === "true";
-        if (!TESTING_MODE) {
-            const verifyCheck = await pool.query(
-                "SELECT id, is_verified, created_at FROM otp_verification WHERE person_id = $1 AND is_verified = true AND created_at >= NOW() - INTERVAL '15 minutes' ORDER BY created_at DESC LIMIT 1",
-                [normalizedEmail]
-            );
-
-            if (verifyCheck.rows.length === 0 || !verifyCheck.rows[0].is_verified) {
-                return res.status(403).json({ success: false, message: "Email not verified or verification session expired" });
-            }
-        } else {
-            console.log(`[TESTING MODE] Skipping email verification check for: ${normalizedEmail}`);
+        if (!registrationGrant || !/^[a-f0-9]{64}$/i.test(registrationGrant)) {
+            return res.status(403).json({ success: false, message: "Email verification grant required" });
         }
-        // =========================================================
 
         // Hash password
         const hashedPassword = await bcrypt.hash(password, 10);
@@ -165,30 +199,41 @@ router.post("/signup", authLimiter, async (req, res) => {
         try {
             await client.query("BEGIN");
 
-            const hostelRecord = await findOrCreateHostel(client, { name: hostel });
+            const consumed = await client.query(
+                "DELETE FROM otp_verification WHERE person_id = $1 AND otp = $2 AND is_verified = true AND expires_at > NOW() RETURNING id",
+                [normalizedEmail, hashOtp(registrationGrant)]
+            );
+            if (consumed.rowCount !== 1) {
+                await client.query('ROLLBACK');
+                return res.status(403).json({ success: false, message: "Email verification grant expired or used" });
+            }
+
+            const hostelResult = await client.query('SELECT id, name FROM hostel WHERE name = $1', [hostel.trim()]);
+            const hostelRecord = hostelResult.rows[0];
             if (!hostelRecord) {
                 await client.query("ROLLBACK");
                 return res.status(400).json({ success: false, message: "A valid hostel is required" });
             }
 
-            const roomRecord = await findOrCreateRoom(client, {
-                hostelId: hostelRecord.id,
-                roomNumber: room,
-            });
+            const roomResult = await client.query(
+                `UPDATE room SET current_occupancy = current_occupancy + 1
+                 WHERE id = (SELECT id FROM room WHERE hostel_id = $1 AND room_number = $2 ORDER BY block NULLS FIRST LIMIT 1)
+                   AND hostel_id = $1 AND current_occupancy < max_capacity
+                 RETURNING id, room_number`,
+                [hostelRecord.id, room.trim()]
+            );
+            const roomRecord = roomResult.rows[0];
             if (!roomRecord) {
                 await client.query("ROLLBACK");
-                return res.status(400).json({ success: false, message: "A valid room number is required" });
+                return res.status(409).json({ success: false, message: "Room is unavailable or full" });
             }
 
             await client.query(
                 `INSERT INTO students
-                (id, name, email, password, phone, hostel, hostel_id, physical_room_id, department, roll_no, degree_type, academic_year)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-                [studentId, name, normalizedEmail, hashedPassword, phone, hostelRecord.name, hostelRecord.id, roomRecord.id, department, rollno, degree_type, academic_year]
+                (id, name, email, password, phone, hostel, hostel_id, physical_room_id, department, roll_no, degree_type, academic_year, current_year)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+                [studentId, name, normalizedEmail, hashedPassword, phone, hostelRecord.name, hostelRecord.id, roomRecord.id, department, rollno, degree_type, academic_year, currentYear]
             );
-
-            // Clean up and consume verified OTPs
-            await client.query("DELETE FROM otp_verification WHERE person_id = $1", [normalizedEmail]);
 
             await client.query("COMMIT");
             
@@ -216,7 +261,7 @@ router.post("/signup", authLimiter, async (req, res) => {
 
             const accessToken = generateAccessToken({
                 id: studentId,
-                email: email,
+                email: normalizedEmail,
                 role: "student",
                 hostel: hostelRecord.name,
                 sessionId: session.id
@@ -225,13 +270,13 @@ router.post("/signup", authLimiter, async (req, res) => {
             // Build the complete user object to return to the frontend
             const fullUser = {
                 id: studentId,
-                name,
-                email,
-                phone,
+                name: name.trim(),
+                email: normalizedEmail,
+                phone: phone.trim(),
                 hostel: hostelRecord.name,
                 physical_room_id: roomRecord.room_number,
-                department,
-                roll_no: rollno,
+                department: department.trim(),
+                roll_no: rollno.trim(),
                 degree_type,
                 academic_year,
                 role: "student",

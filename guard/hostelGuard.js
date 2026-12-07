@@ -4,14 +4,19 @@ const pool = require("../db/db");
 const asyncHandler = require("../utils/asyncHandler");
 const ApiError = require("../utils/apiError");
 const ApiResponse = require("../utils/apiResponse");
-const deviceAuthRoutes = require("./deviceAuth");
 const { verifyGuardDevice } = require("../middleware/guardDeviceAuth");
-
-// Mount device activation endpoints (public)
-router.use("/device", deviceAuthRoutes);
+const { deviceLimiter } = require('../middleware/rateLimiter');
+const { publishPending, currentCursor, changesSince } = require('../utils/outpassSyncFeed');
 
 // All subsequent hostel guard endpoints require device verification
 router.use(verifyGuardDevice);
+router.use((req, res, next) => {
+    if (!req.path.startsWith('/hostel-')) return next();
+    if (req.guardDevice?.guard_type !== 'HOSTEL_GATE' || !req.guardDevice?.hostel_id) {
+        return next(new ApiError(403, "This device is not configured as a Hostel Gate terminal for an assigned hostel."));
+    }
+    return deviceLimiter(req, res, next);
+});
 
 /*
 =================================================
@@ -24,7 +29,7 @@ Supports delta sync via ?updated_since=
 router.get(
     "/hostel-monitor",
     asyncHandler(async (req, res) => {
-        const { updated_since } = req.query;
+        const { cursor } = req.query;
         const device = req.guardDevice;
 
         // Hostel guard must have a hostel_id bound to their device
@@ -61,7 +66,11 @@ router.get(
                 s.degree_type  AS degree_type,
                 r.room_number  AS room,
                 r.room_number  AS room_no,
-                s.parent_number AS parent_contact
+                s.parent_number AS parent_contact,
+                EXISTS (
+                    SELECT 1 FROM hostel_visit_log hvl
+                    WHERE hvl.outpass_id = o.id AND hvl.auto_exit = true
+                ) AS _auto_exit_hostel
             FROM outpass o
             JOIN students s ON o.student_id = s.id
             LEFT JOIN room r ON r.id = s.physical_room_id
@@ -70,41 +79,41 @@ router.get(
 
         const params = [hostelId];
 
-        // Delta sync mode
-        if (updated_since) {
-            const ts = new Date(updated_since);
-            if (isNaN(ts.getTime())) {
-                throw new ApiError(400, "Invalid updated_since timestamp");
-            }
-
-            query += ` AND (o.updated_at >= $2 OR o.created_at >= $2) ORDER BY o.updated_at ASC`;
-            params.push(ts.toISOString());
-
-            const result = await pool.query(query, params);
-            return res.status(200).json(
-                new ApiResponse(
-                    200,
-                    {
-                        data: result.rows,
-                        outpasses: result.rows,
-                        delta: true,
-                        server_time: new Date().toISOString()
-                    },
-                    "Delta hostel outpass data fetched successfully"
-                )
-            );
+        await publishPending();
+        if (cursor !== undefined) {
+            if (!/^\d+$/.test(String(cursor))) throw new ApiError(400, 'Invalid sync cursor');
+            const { events, hasMore } = await changesSince(cursor, hostelId);
+            const ids = [...new Set(events.map(event => event.outpass_id))];
+            const rows = ids.length
+                ? (await pool.query(`${query} AND o.id = ANY($2::text[])`, [hostelId, ids])).rows
+                : [];
+            const byId = new Map(rows.map(row => [row.id, row]));
+            const changes = events.map(event => byId.get(event.outpass_id) || {
+                id: event.outpass_id, outp_status: 'Deleted', is_active: false
+            });
+            return res.status(200).json(new ApiResponse(200, {
+                data: changes, delta: true, has_more: hasMore,
+                sync_cursor: events.at(-1)?.seq || cursor
+            }, 'Hostel outpass changes fetched successfully'));
         }
 
+        const syncCursor = /^\d+$/.test(String(req.query.snapshot_cursor || ''))
+            ? req.query.snapshot_cursor : await currentCursor();
+
         // Full sync: only Approved + active outpasses
-        query += ` AND o.outp_status = 'Approved' AND o.is_active = true ORDER BY o.created_at DESC`;
-        const result = await pool.query(query, params);
+        query += ` AND o.outp_status = 'Approved' AND o.is_active = true
+                   AND o.id > $2::text ORDER BY o.id ASC LIMIT 251`;
+        const result = await pool.query(query, [hostelId, String(req.query.page_after || '')]);
+        const page = result.rows.slice(0, 250);
 
         return res.status(200).json(
             new ApiResponse(
                 200,
                 {
-                    data: result.rows,
-                    outpasses: result.rows,
+                    data: page,
+                    sync_cursor: syncCursor,
+                    has_more: result.rows.length > 250,
+                    next_page: page.at(-1)?.id || null,
                     server_time: new Date().toISOString()
                 },
                 "Hostel guard monitor data fetched successfully"
@@ -184,6 +193,10 @@ router.post(
 
             // ─── HOSTEL EXIT ───────────────────────────────────────────────────
             if (action === "hostel_exit") {
+                if (!outpass.is_active || new Date(outpass.departure_datetime) > new Date() ||
+                    new Date(outpass.arrival_datetime) < new Date()) {
+                    throw new ApiError(409, "Outpass is not valid for hostel exit");
+                }
                 if (outpass.hostel_std_status === "Out") {
                     throw new ApiError(400, "Student is already recorded as outside hostel");
                 }
@@ -313,35 +326,53 @@ router.post(
 
         const synced_ids = [];
         const failed_ids = [];
+        const conflicts = [];
+        const reject = (id, reason, serverStatus = null) => {
+            failed_ids.push(id);
+            conflicts.push({ id, reason, server_status: serverStatus });
+        };
 
         const client = await pool.connect();
 
         try {
+            // Batch pre-fetch all already processed log IDs in a single query
             for (const log of sortedLogs) {
                 const { id, outpass_id, action, remark, timestamp } = log;
 
                 if (!id || !outpass_id || !action) {
-                    failed_ids.push(id || "unknown");
+                    reject(id || "unknown", "INVALID_LOG");
                     continue;
                 }
 
                 const actionedAt = timestamp ? new Date(timestamp) : new Date();
-
-                // Idempotency: skip if already synced
-                const existing = await client.query(
-                    `SELECT id FROM hostel_guard_action_log WHERE id = $1;`,
-                    [id]
-                );
-                if (existing.rows.length > 0) {
-                    synced_ids.push(id);
+                if (isNaN(actionedAt.getTime()) || actionedAt.getTime() > Date.now() + 5 * 60 * 1000) {
+                    reject(id, "INVALID_TIMESTAMP");
                     continue;
                 }
 
                 try {
                     await client.query("BEGIN");
 
+                    const claim = await client.query(
+                        `INSERT INTO hostel_guard_action_log
+                            (id, outpass_id, action, gate, remark, guard_id, actioned_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)
+                         ON CONFLICT (id) DO NOTHING RETURNING id;`,
+                        [id, outpass_id, action, device.gate || "Hostel Gate", remark || "", guardId, actionedAt]
+                    );
+                    if (claim.rowCount === 0) {
+                        const original = await client.query('SELECT outpass_id, action, guard_id FROM hostel_guard_action_log WHERE id = $1', [id]);
+                        await client.query('ROLLBACK');
+                        const same = original.rows[0] && original.rows[0].outpass_id === outpass_id &&
+                            original.rows[0].action === action && original.rows[0].guard_id === guardId;
+                        if (same) synced_ids.push(id);
+                        else reject(id, "EVENT_ID_CONFLICT");
+                        continue;
+                    }
+
                     const outpassRes = await client.query(
                         `SELECT o.id, o.student_id, o.outp_status, o.hostel_std_status, o.std_status,
+                                o.is_active, o.departure_datetime, o.arrival_datetime,
                                 s.current_year, s.hostel_id AS student_hostel_id
                          FROM outpass o
                          JOIN students s ON o.student_id = s.id
@@ -352,14 +383,22 @@ router.post(
 
                     if (outpassRes.rows.length === 0) {
                         await client.query("ROLLBACK");
-                        failed_ids.push(id);
+                        reject(id, "OUTPASS_NOT_FOUND");
                         continue;
                     }
 
                     const outpass = outpassRes.rows[0];
 
+                    if (device.hostel_id && outpass.student_hostel_id && device.hostel_id !== outpass.student_hostel_id) {
+                        await client.query("ROLLBACK");
+                        reject(id, "HOSTEL_MISMATCH");
+                        continue;
+                    }
+
                     if (action === "hostel_exit") {
-                        if (outpass.hostel_std_status === "In" && outpass.outp_status === "Approved") {
+                        if (outpass.hostel_std_status === "In" && outpass.outp_status === "Approved" &&
+                            outpass.is_active && actionedAt >= new Date(outpass.departure_datetime) &&
+                            actionedAt <= new Date(outpass.arrival_datetime)) {
                             await client.query(
                                 `INSERT INTO hostel_visit_log
                                     (outpass_id, student_id, hostel_id, hostel_exit_time, exit_guard_id, remark, auto_exit)
@@ -373,7 +412,11 @@ router.post(
                                 [outpass_id]
                             );
                         }
-                        // If already Out — treat as already synced, no error
+                        else {
+                            await client.query('ROLLBACK');
+                            reject(id, "STATE_CONFLICT", outpass.hostel_std_status);
+                            continue;
+                        }
                     } else if (action === "hostel_enter") {
                         if (outpass.hostel_std_status === "Out") {
                             await client.query(
@@ -396,27 +439,22 @@ router.post(
                                 );
                             }
                         }
-                        // If already In — treat as already synced
+                        else {
+                            await client.query('ROLLBACK');
+                            reject(id, "STATE_CONFLICT", outpass.hostel_std_status);
+                            continue;
+                        }
                     } else {
                         await client.query("ROLLBACK");
-                        failed_ids.push(id);
+                        reject(id, "INVALID_ACTION");
                         continue;
                     }
-
-                    // Insert audit record (idempotent via ON CONFLICT DO NOTHING)
-                    await client.query(
-                        `INSERT INTO hostel_guard_action_log
-                            (id, outpass_id, action, gate, remark, guard_id, actioned_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7)
-                         ON CONFLICT (id) DO NOTHING;`,
-                        [id, outpass_id, action, device.gate || "Hostel Gate", remark || "", guardId, actionedAt]
-                    );
 
                     await client.query("COMMIT");
                     synced_ids.push(id);
                 } catch (err) {
                     try { await client.query("ROLLBACK"); } catch (_) {}
-                    failed_ids.push(id);
+                    reject(id, "PROCESSING_ERROR");
                 }
             }
         } finally {
@@ -426,7 +464,7 @@ router.post(
         return res.status(200).json(
             new ApiResponse(
                 200,
-                { synced_ids, failed_ids },
+                { synced_ids, failed_ids, conflicts },
                 `Synced ${synced_ids.length} hostel log(s), failed ${failed_ids.length}`
             )
         );

@@ -5,13 +5,15 @@
  * Runs against the local Express app without requiring open ports or external tools.
  */
 
-const { describe, it } = require('node:test');
+const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const jwt = require('jsonwebtoken');
 
 // Load environment variables and Express app instance
 require('dotenv').config();
 const app = require('../index');
+const pool = require('../db/db');
+after(async () => { await pool.end(); });
 
 const JWT_SECRET = process.env.JWT_SECRET || 'test_secret_for_audit';
 
@@ -60,9 +62,29 @@ describe('1. Unauthenticated Endpoint Protection', () => {
         });
         assert.equal(res.status, 401, 'Warden student status route must return 401');
     });
+
+    it('rejects /complaint/all without token (401)', async () => {
+        const res = await makeRequest('/complaint/all');
+        assert.equal(res.status, 401, 'Complaint endpoint must require authentication');
+    });
+
+    it('returns NO_CREDENTIALS reason on guard endpoints without device headers (401)', async () => {
+        const res = await makeRequest('/api/guard/monitor');
+        assert.equal(res.status, 401);
+        assert.equal(res.body.reason, 'NO_CREDENTIALS');
+    });
 });
 
 describe('2. Token Integrity & Signature Verification', () => {
+    it('rejects forged all-device logout and supplied session IDs', async () => {
+        const forged = jwt.sign({ id: 'victim', role: 'warden', sessionId: 'victim-session' }, 'wrong-secret');
+        const res = await makeRequest('/api/auth/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${forged}` },
+            body: JSON.stringify({ allDevices: true, sessionId: 'victim-session' })
+        });
+        assert.equal(res.status, 401);
+    });
     it('rejects tokens signed with a fake/wrong secret (401)', async () => {
         const fakeToken = jwt.sign(
             { id: 'fake-user-id', role: 'chief_warden' },
@@ -126,6 +148,18 @@ describe('3. Role-Based Access Control Boundaries', () => {
 });
 
 describe('4. Input Validation & Error Handling', () => {
+    it('requires the one-time grant when submitting signup details', async () => {
+        const res = await makeRequest('/api/auth/signup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name: 'Test Student', email: 'test@nith.ac.in', password: 'longpassword',
+                phone: '1234567890', hostel: 'A', room: '101', department: 'CSE',
+                rollno: '123', degree_type: 'BTech', academic_year: '1'
+            })
+        });
+        assert.equal(res.status, 403);
+    });
     it('handles empty login bodies gracefully with 400 Bad Request', async () => {
         const res = await makeRequest('/api/auth/login', {
             method: 'POST',
@@ -139,6 +173,18 @@ describe('4. Input Validation & Error Handling', () => {
 });
 
 describe('5. CSRF Origin Verification Defense', () => {
+    it('rejects an unrelated Render origin even with a Bearer header', async () => {
+        const res = await makeRequest('/api/auth/login', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Origin': 'https://attacker.onrender.com',
+                'Authorization': 'Bearer fake'
+            },
+            body: JSON.stringify({ email: 'test@nith.ac.in', password: 'wrong' })
+        });
+        assert.equal(res.status, 403);
+    });
     it('blocks mutating requests originating from unauthorized third-party domains (403)', async () => {
         const res = await makeRequest('/api/auth/login', {
             method: 'POST',

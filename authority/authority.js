@@ -6,6 +6,27 @@ const bcrypt = require("bcryptjs");
 const authenticateAdmin = require("../middleware/middleware");
 const { findOrCreateHostel } = require("../db/hostel");
 
+router.patch('/students/:id/residency', authenticateAdmin, async (req, res) => {
+    try {
+        if (req.user.role !== 'chief-warden') return res.status(403).json({ success: false, message: 'Unauthorized' });
+        const { residency_type } = req.body;
+        if (!['HOSTELLER', 'DAY_SCHOLAR'].includes(residency_type)) {
+            return res.status(400).json({ success: false, message: 'Invalid residency type' });
+        }
+        const result = await pool.query(
+            `UPDATE students s SET residency_type = $1 WHERE s.id = $2
+             AND NOT EXISTS (SELECT 1 FROM outpass o WHERE o.student_id = s.id AND o.is_active = true)
+             RETURNING id, roll_no, residency_type`,
+            [residency_type, req.params.id]
+        );
+        if (!result.rowCount) return res.status(409).json({ success: false, message: 'Student not found or has an active outpass' });
+        return res.json({ success: true, student: result.rows[0] });
+    } catch (error) {
+        console.error(error);
+        return res.status(500).json({ success: false, message: 'Server Error' });
+    }
+});
+
 // ==========================================
 // 1. WARDENS MANAGEMENT (Chief Warden Only)
 // ==========================================
@@ -38,6 +59,7 @@ router.post("/wardens", authenticateAdmin, async (req, res) => {
             return res.status(400).json({ success: false, message: "All fields are required" });
         }
 
+        const normalizedEmail = String(email).trim().toLowerCase();
         // Hash the password
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
@@ -49,7 +71,7 @@ router.post("/wardens", authenticateAdmin, async (req, res) => {
 
         await pool.query(
             "INSERT INTO authority (id, name, email, password, phone, hostel, hostel_id, status, approved_by) VALUES ($1, $2, $3, $4, $5, $6, $7, 'warden', true)",
-            [id, name, email, hashedPassword, phone, hostelRecord.name, hostelRecord.id]
+            [id, String(name).trim(), normalizedEmail, hashedPassword, String(phone).trim(), hostelRecord.name, hostelRecord.id]
         );
 
         res.json({ success: true, message: "Warden allotted successfully" });
@@ -64,32 +86,48 @@ router.post("/wardens", authenticateAdmin, async (req, res) => {
 
 // DELETE revoke a warden
 router.delete("/wardens/:id", authenticateAdmin, async (req, res) => {
+    let client;
     try {
         if (req.user.role !== "chief-warden") {
             return res.status(403).json({ success: false, message: "Unauthorized" });
         }
         
-        await pool.query("DELETE FROM authority WHERE id = $1 AND status = 'warden'", [req.params.id]);
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const removed = await client.query("DELETE FROM authority WHERE id = $1 AND status = 'warden' RETURNING id", [req.params.id]);
+        if (removed.rowCount) await client.query("UPDATE user_session SET is_active = false, refresh_token_hash = NULL, logout_time = NOW() WHERE actor_id = $1 AND actor_type = 'AUTHORITY'", [req.params.id]);
+        await client.query('COMMIT');
         res.json({ success: true, message: "Warden removed" });
     } catch (error) {
+        if (client) await client.query('ROLLBACK');
         console.error(error);
         res.status(500).json({ success: false, message: "Server Error" });
+    } finally {
+        client?.release();
     }
 });
 
 // PATCH toggle warden approval
 router.patch("/wardens/:id/toggle-approval", authenticateAdmin, async (req, res) => {
+    let client;
     try {
         if (req.user.role !== "chief-warden") {
             return res.status(403).json({ success: false, message: "Unauthorized" });
         }
         
         const { approved_by } = req.body;
-        await pool.query("UPDATE authority SET approved_by = $1 WHERE id = $2 AND status = 'warden'", [approved_by, req.params.id]);
+        client = await pool.connect();
+        await client.query('BEGIN');
+        await client.query("UPDATE authority SET approved_by = $1 WHERE id = $2 AND status = 'warden'", [approved_by, req.params.id]);
+        if (approved_by !== true) await client.query("UPDATE user_session SET is_active = false, refresh_token_hash = NULL, logout_time = NOW() WHERE actor_id = $1 AND actor_type = 'AUTHORITY'", [req.params.id]);
+        await client.query('COMMIT');
         res.json({ success: true, message: "Warden approval status updated" });
     } catch (error) {
+        if (client) await client.query('ROLLBACK');
         console.error(error);
         res.status(500).json({ success: false, message: "Server Error" });
+    } finally {
+        client?.release();
     }
 });
 
@@ -104,12 +142,12 @@ router.get("/attendants", authenticateAdmin, async (req, res) => {
             return res.status(403).json({ success: false, message: "Unauthorized" });
         }
         
-        let query = "SELECT id, name, email, phone, hostel, hostel_id, status, approved_by, created_at FROM authority WHERE status = 'attendent'";
+        let query = "SELECT id, name, email, phone, hostel, hostel_id, status, approved_by, created_at FROM authority WHERE status IN ('attendent', 'attendant')";
         let params = [];
         
         if (req.user.role === "warden") {
-            query += " AND hostel = $1";
-            params.push(req.user.hostel);
+            query += " AND hostel_id = $1";
+            params.push(req.user.hostel_id);
         }
         
         query += " ORDER BY created_at DESC";
@@ -135,22 +173,30 @@ router.post("/attendants", authenticateAdmin, async (req, res) => {
             return res.status(400).json({ success: false, message: "All fields are required" });
         }
 
-        if (req.user.role === "warden" && req.user.hostel !== hostel) {
-             return res.status(403).json({ success: false, message: "Cannot assign to a different hostel" });
-        }
-
+        const normalizedEmail = String(email).trim().toLowerCase();
         // Hash the password
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
         const id = crypto.randomUUID();
-        const hostelRecord = await findOrCreateHostel(pool, { name: hostel, id: hostel_id });
+        const actorHostel = req.user.role === "warden"
+            ? await pool.query("SELECT hostel_id FROM authority WHERE id = $1 AND status = 'warden' AND approved_by = true", [req.user.id])
+            : null;
+        if (req.user.role === "warden" &&
+            (!actorHostel.rows[0]?.hostel_id || String(actorHostel.rows[0].hostel_id) !== String(hostel_id))) {
+            return res.status(403).json({ success: false, message: "Cannot assign to a different hostel" });
+        }
+        const targetHostel = await pool.query("SELECT id, name FROM hostel WHERE id = $1", [hostel_id]);
+        const hostelRecord = targetHostel.rows[0];
         if (!hostelRecord) {
             return res.status(400).json({ success: false, message: "A valid hostel is required" });
+        }
+        if (req.user.role === "chief-warden" && hostelRecord.name !== hostel) {
+            return res.status(400).json({ success: false, message: "Hostel name and ID do not match" });
         }
 
         await pool.query(
             "INSERT INTO authority (id, name, email, password, phone, hostel, hostel_id, status, approved_by) VALUES ($1, $2, $3, $4, $5, $6, $7, 'attendent', true)",
-            [id, name, email, hashedPassword, phone, hostelRecord.name, hostelRecord.id]
+            [id, String(name).trim(), normalizedEmail, hashedPassword, String(phone).trim(), hostelRecord.name, hostelRecord.id]
         );
 
         res.json({ success: true, message: "Attendant allotted successfully" });
@@ -165,27 +211,37 @@ router.post("/attendants", authenticateAdmin, async (req, res) => {
 
 // DELETE revoke an attendant
 router.delete("/attendants/:id", authenticateAdmin, async (req, res) => {
+    let client;
     try {
         if (req.user.role !== "warden" && req.user.role !== "chief-warden") {
             return res.status(403).json({ success: false, message: "Unauthorized" });
         }
 
-        let query = "DELETE FROM authority WHERE id = $1 AND status = 'attendent'";
+        let query = "DELETE FROM authority WHERE id = $1 AND status IN ('attendent', 'attendant')";
         let params = [req.params.id];
 
         if (req.user.role === "warden") {
-             query += " AND hostel = $2";
-             params.push(req.user.hostel);
+             query += " AND hostel_id = $2";
+             params.push(req.user.hostel_id);
         }
 
-        const result = await pool.query(query, params);
+        client = await pool.connect();
+        await client.query('BEGIN');
+        query += ' RETURNING id';
+        const result = await client.query(query, params);
         if (result.rowCount === 0) {
+             await client.query('ROLLBACK');
              return res.status(404).json({ success: false, message: "Attendant not found or permission denied" });
         }
+        await client.query("UPDATE user_session SET is_active = false, refresh_token_hash = NULL, logout_time = NOW() WHERE actor_id = $1 AND actor_type = 'AUTHORITY'", [req.params.id]);
+        await client.query('COMMIT');
         res.json({ success: true, message: "Attendant removed" });
     } catch (error) {
+        if (client) await client.query('ROLLBACK');
         console.error(error);
         res.status(500).json({ success: false, message: "Server Error" });
+    } finally {
+        client?.release();
     }
 });
 
@@ -304,6 +360,7 @@ router.post("/devices/:id/reset", authenticateAdmin, async (req, res) => {
                  device_info = NULL,
                  device_token = NULL,
                  activation_code = $1,
+                 approved_at = CURRENT_TIMESTAMP,
                  status = 'PENDING_ACTIVATION',
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = $2
@@ -403,23 +460,52 @@ router.delete("/devices/:id", authenticateAdmin, async (req, res) => {
 
 // PATCH toggle attendant approval
 router.patch("/attendants/:id/toggle-approval", authenticateAdmin, async (req, res) => {
+    let client;
     try {
         if (req.user.role !== "warden" && req.user.role !== "chief-warden") {
             return res.status(403).json({ success: false, message: "Unauthorized" });
         }
-        
+
         const { approved_by } = req.body;
-        // Wardens can only toggle attendants in their own hostel
-        if (req.user.role === "warden") {
-            await pool.query("UPDATE authority SET approved_by = $1 WHERE id = $2 AND status = 'attendent' AND hostel = $3", [approved_by, req.params.id, req.user.hostel]);
-        } else {
-            await pool.query("UPDATE authority SET approved_by = $1 WHERE id = $2 AND status = 'attendent'", [approved_by, req.params.id]);
+        if (typeof approved_by !== "boolean") {
+            return res.status(400).json({ success: false, message: "approved_by boolean is required" });
         }
-        
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+        let updated;
+        if (req.user.role === "warden") {
+            updated = await client.query(
+                "UPDATE authority SET approved_by = $1 WHERE id = $2 AND status IN ('attendent', 'attendant') AND hostel_id = $3 RETURNING id",
+                [approved_by, req.params.id, req.user.hostel_id]
+            );
+        } else {
+            updated = await client.query(
+                "UPDATE authority SET approved_by = $1 WHERE id = $2 AND status IN ('attendent', 'attendant') RETURNING id",
+                [approved_by, req.params.id]
+            );
+        }
+
+        if (updated.rowCount === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ success: false, message: "Attendant not found or permission denied" });
+        }
+
+        if (approved_by !== true) {
+            await client.query(
+                "UPDATE user_session SET is_active = false, refresh_token_hash = NULL, logout_time = NOW() WHERE actor_id = $1 AND actor_type = 'AUTHORITY'",
+                [req.params.id]
+            );
+        }
+        await client.query("COMMIT");
+
         res.json({ success: true, message: "Attendant approval status updated" });
     } catch (error) {
+        if (client) await client.query("ROLLBACK");
         console.error(error);
         res.status(500).json({ success: false, message: "Server Error" });
+    } finally {
+        client?.release();
     }
 });
 router.get("/outpass-cutoff", authenticateAdmin, async (req, res) => {

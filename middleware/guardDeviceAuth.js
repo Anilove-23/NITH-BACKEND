@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const pool = require("../db/db");
 const ApiError = require("../utils/apiError");
 const asyncHandler = require("../utils/asyncHandler");
+const { getClientIp, verifyDeviceToken } = require("../utils/authHelpers");
 
 /**
  * Middleware to verify Guard Terminal Device Fingerprint & Token
@@ -16,64 +17,41 @@ const verifyGuardDevice = asyncHandler(async (req, res, next) => {
     const fingerprintHash = req.headers["x-device-fingerprint"] || req.body?.fingerprint_hash || req.query?.fingerprint_hash;
     const deviceToken = req.headers["x-device-token"] || req.body?.device_token || req.query?.device_token;
 
-    const clientIp = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "127.0.0.1";
+    const clientIp = getClientIp(req) || "127.0.0.1";
 
     if (!deviceId) {
-        throw new ApiError(401, "Device credentials missing. Please activate this device with Chief Warden.");
+        throw new ApiError(401, "Device credentials missing. Please activate this device with Chief Warden.", [], "", "NO_CREDENTIALS");
     }
 
-    const result = await pool.query(
-        "SELECT * FROM guard_devices WHERE id = $1",
-        [deviceId]
-    );
-
+    const result = await pool.query("SELECT * FROM guard_devices WHERE id = $1", [deviceId]);
     if (result.rows.length === 0) {
-        throw new ApiError(401, "Unrecognized device. Please register this terminal with the Chief Warden.");
+        throw new ApiError(401, "Unrecognized device. Please register this terminal with the Chief Warden.", [], "", "DEVICE_NOT_FOUND");
     }
-
     const device = result.rows[0];
 
     // Check device status
     if (device.status === "REVOKED" || device.status === "BLOCKED") {
         await pool.query(
             "INSERT INTO guard_device_logs (id, device_id, event_type, ip_address, details) VALUES ($1, $2, 'REVOKED_ACCESS_ATTEMPT', $3, $4)",
-            [crypto.randomUUID ? crypto.randomUUID() : require("crypto").randomUUID(), deviceId, clientIp, "Attempted access on revoked/blocked device"]
+            [crypto.randomUUID(), deviceId, clientIp, "Attempted access on revoked/blocked device"]
         );
-        throw new ApiError(403, "This device has been deactivated/revoked by the Chief Warden.");
+        throw new ApiError(403, "This device has been deactivated/revoked by the Chief Warden.", [], "", "DEVICE_REVOKED");
     }
 
     if (device.status === "PENDING_ACTIVATION") {
-        throw new ApiError(403, "Device is not yet activated. Please complete activation using your pairing code.");
+        throw new ApiError(403, "Device is not yet activated. Please complete activation using your pairing code.", [], "", "PENDING_ACTIVATION");
     }
 
-    // Verify token using constant-time comparison
-    let tokenMatches = false;
-    if (deviceToken && device.device_token) {
-        const bufA = Buffer.from(String(deviceToken));
-        const bufB = Buffer.from(String(device.device_token));
-        if (bufA.length === bufB.length) {
-            tokenMatches = crypto.timingSafeEqual(bufA, bufB);
-        }
-    }
+    // Verify token using constant-time comparison (supports hashed & legacy tokens)
+    const tokenMatches = verifyDeviceToken(deviceToken, device.device_token);
 
     if (!tokenMatches) {
-        throw new ApiError(401, "Invalid device session. Please re-activate this terminal.");
+        throw new ApiError(401, "Invalid device session. Please re-activate this terminal.", [], "", "TOKEN_MISMATCH");
     }
 
-    // Verify Hardware Fingerprint Hash (with auto-sync when token is valid)
-    if (device.fingerprint_hash && fingerprintHash && device.fingerprint_hash !== fingerprintHash) {
-        // Log fingerprint variation for security audit without crashing guard operations
-        const logId = crypto.randomUUID ? crypto.randomUUID() : require("crypto").randomUUID();
-        pool.query(
-            "INSERT INTO guard_device_logs (id, device_id, event_type, ip_address, details) VALUES ($1, $2, 'FINGERPRINT_VARIATION', $3, $4)",
-            [logId, deviceId, clientIp, `Previous: ${device.fingerprint_hash.substring(0, 12)}..., Updated: ${fingerprintHash.substring(0, 12)}...`]
-        ).catch(() => {});
-
-        // Update stored fingerprint to latest stable hardware state
-        pool.query(
-            "UPDATE guard_devices SET fingerprint_hash = $1 WHERE id = $2",
-            [fingerprintHash, deviceId]
-        ).catch(() => {});
+    // Verify Hardware Fingerprint Hash
+    if (!fingerprintHash || !device.fingerprint_hash || device.fingerprint_hash !== fingerprintHash) {
+        throw new ApiError(401, "Device fingerprint does not match. Ask the Chief Warden to reset this terminal.", [], "", "FINGERPRINT_MISMATCH");
     }
 
     // Update last active timestamp & IP asynchronously
